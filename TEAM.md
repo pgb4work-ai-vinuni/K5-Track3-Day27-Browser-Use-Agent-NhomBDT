@@ -7,6 +7,6 @@
 
 | Họ tên | Email @vinuni.edu.vn | Mã học viên |
 |---|---|---|
-| Thành viên 1 | | |
-| Thành viên 2 | | |
-| Thành viên 3 | | |
+| Phan Gia Bảo | 26ai.baopg4@vinuni.edu.vn | 2A202603562 |
+| Nguyễn Đắc Thể | 26ai.thend@vinuni.edu.vn | 2A202603529 |
+| Trần Quốc Đông | 26ai.dongtq@vinuni.edu.vn | 2A202603643 |
