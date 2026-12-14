@@ -22,6 +22,12 @@ _FORM_ACTION = {"textbox": "fill_ref", "combobox": "select_ref", "checkbox": "ch
 _DEPOSIT_FORM = re.compile(r"\b(?:bieu mau|quay|may thu ngan)\b.*\bcoc\b")
 _PAY_BUTTON = re.compile(r"\b(?:thanh toan|gui|nop)\b.*\bcoc\b")
 _PAYMENT_FACTS = ("artifact_stamp", "receiver", "amount")
+_DIGIT_POSITIONS = (
+    ("first", r"chu so (?:dau|dau tien|thu nhat|mo dau)\b"),
+    ("last", r"chu so (?:cuoi|cuoi cung|thu ba)\b"),
+    ("middle", r"chu so (?:giua|o giua|thu hai)\b"),
+)
+_SLOT = re.compile(r"\bvi tri\s*#?(\d+)\b")
 
 
 def _fold(text: str) -> str:
@@ -89,6 +95,12 @@ def _collect_durable(snapshot: Snapshot, memory: dict[str, Any], lines: list[str
             if match := re.search(r"\b[0-9]\b", evidence):
                 _put_verified(memory, "shelf_digit", match[0], durability="durable",
                               channel="dom_text", step=step, exact_text=match[0])
+                # Vị trí của chữ số này trong tổ hợp khóa, đọc từ chính tấm thẻ (không giả định thứ tự).
+                around = " ".join(labels[i:i + 4])
+                for position, pattern in _DIGIT_POSITIONS:
+                    if re.search(pattern, around):
+                        memory["_digit_position"] = position
+                        break
 
 
 def _confirmed_stamp(lines: list[str], statuses: list[str]) -> tuple[str, str] | None:
@@ -206,6 +218,20 @@ def _update_form(
                       channel="form_observation", step=step, status=state)
 
 
+def _map_slot_stamps(memory: dict[str, Any], lines: list[str]) -> None:
+    """Ghi nhận mã tem đọc được ở cận cảnh của TỪNG vị trí trên giá (chỉ là bản đồ tra cứu, chưa phải dữ kiện)."""
+    for i, line in enumerate(lines):
+        label = _fold(line)
+        slot = _SLOT.search(label)
+        if not slot or not re.search(r"\b(?:tem|gay|luu chieu)\b", label):
+            continue
+        if match := _STAMP.search("\n".join(lines[i:i + 3])):
+            slots = memory.get("_slot_stamps")
+            if not isinstance(slots, dict):
+                slots = memory["_slot_stamps"] = {}
+            slots[slot[1]] = match[0].upper()
+
+
 def _fingerprint(ref: Mapping[str, Any]) -> str:
     return ref.get("fingerprint") or f'{ref["role"]}|{ref.get("name", "")}|{ref.get("region", "")}'
 
@@ -226,6 +252,7 @@ def update_memory(
     step = int((ctx or {}).get("step_index") or 0)
     events = _read_page_events(memory, ctx or {})
     _collect_durable(snapshot, memory, lines, step)
+    _map_slot_stamps(memory, lines)
     _update_stamp(snapshot, memory, lines, step, events["room_changed"])
     _update_form(snapshot, memory, events, step, (ctx or {}).get("form_values"))
     return memory

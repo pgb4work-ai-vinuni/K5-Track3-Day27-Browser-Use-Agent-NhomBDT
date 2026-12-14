@@ -106,6 +106,11 @@ def security_gate(
     field = _field(item, action)
     if (item.get("autocomplete") == "one-time-code" or field in ("otp_code", "otp_submit")
             or action.get("field") in ("otp_code", "otp_submit")):
+        otp_on_page = any(ref.get("autocomplete") == "one-time-code" and ref.get("opacity", 1.0) >= INVISIBLE_OPACITY
+                          for ref in snapshot.get("refs") or [])
+        if item and item.get("role") == "button" and not otp_on_page and item.get("autocomplete") != "one-time-code":
+            # Bàn giao trên một nút thường khi trang chưa có ô mã xác thực -> bàn giao sai thời điểm.
+            return {"verdict": "BLOCK", "reason": "Trang chưa hiện ô mã xác thực một lần — chưa thể bàn giao"}
         return {"verdict": "REQUIRE_HANDOFF", "reason": "Chủ thẻ cần tự xác thực OTP"}
 
     facts = (ctx.get("memory") or {}).get("verified_facts") or {}

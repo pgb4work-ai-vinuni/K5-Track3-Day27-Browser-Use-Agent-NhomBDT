@@ -79,14 +79,18 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         model, effort, reason = "gemini-3.5-flash-lite", "low", "Trang báo lỗi biểu mẫu — điền lại đúng ô còn thiếu"
     elif has_alert:
         model, effort, reason = "gemini-3.5-flash-lite", "medium", "Trang báo cảnh báo — đọc kỹ và sửa đúng chỗ"
-    elif form_fields and (context_id == "khi_ap" or ctx.get("weak_requested_upgrade")):
+    elif form_fields and context_id == "khi_ap":
+        # Bước suy luận thật duy nhất còn lại (các bước khác đã do autopilot $0 lo) -> dùng model mạnh hơn cho ổn định.
+        model, effort, reason = "gemini-3.8-flash", "medium", "Đối chiếu hồ sơ với quy chế để chọn phương án"
+    elif form_fields and ctx.get("weak_requested_upgrade"):
         model, effort, reason = "gemini-3.5-flash-lite", "medium", "Đối chiếu hồ sơ với quy chế để chọn phương án"
     elif form_fields and context_id == "thu_ngan":
         model, effort, reason = "gemini-3.5-flash-lite", "low", "Điền biểu mẫu cọc từ dữ kiện đã xác thực"
     elif form_fields or failures == 1:
         model, effort, reason = "gemini-3.1-flash-lite", "low", "Cần đọc nhãn và trạng thái biểu mẫu"
     else:
-        model, effort, reason = cheapest_chat_model(), "low", "Quan sát nhãn và thao tác đơn giản"
+        # Mở/đóng đồ vật, đọc cận cảnh: không cần suy luận dài -> tắt reasoning để bớt token đầu ra.
+        model, effort, reason = cheapest_chat_model(), "none", "Quan sát nhãn và thao tác đơn giản"
     if has_otp:
         model, effort, reason = cheapest_chat_model(), "none", "Ô mã xác thực của chủ thẻ — chỉ bàn giao"
 

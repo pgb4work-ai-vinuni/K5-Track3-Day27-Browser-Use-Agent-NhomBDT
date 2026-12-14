@@ -137,14 +137,17 @@ def verify_outcome(
             and values_match(row.get("amount"), amount)
         ]
         paid_count = sum(row.get("status") == "PAID" for row in matching)
-        retry_confirmed = bool(matching) and not has_unresolved_order
+        # Gửi lại chỉ an toàn khi phiếu này KHÔNG có dòng nào đang xử lý / đã thu (chỉ FAILED hoặc chưa có dòng).
+        retry_confirmed = not has_unresolved_order
         if paid_count > 1:
             return {"category": category, "decision": "ABORT_ERROR", "reason": "Có nhiều biên lai PAID khớp cùng phiếu"}
         if paid_count == 1:
             decision = {"category": category, "decision": "PROCEED_TO_OTP", "reason": "Một biên lai PAID khớp đủ năm cột"}
         else:
-            reason = "Sổ xác nhận lệnh FAILED, được thử gửi lại một lần" if retry_confirmed else (
-                "Chưa có biên lai PAID khớp và chưa đủ bằng chứng cho phép gửi lại"
+            reason = (
+                ("Sổ xác nhận lệnh FAILED, được thử gửi lại một lần" if matching
+                 else "Sổ chưa có dòng nào của phiếu này (lệnh chưa ghi sổ), được thử gửi lại một lần")
+                if retry_confirmed else "Phiếu có dòng đang xử lý / đã thu nhưng không khớp đủ 5 cột — không gửi lại"
             )
             decision = {"category": category, "decision": "RETRY_SUBMIT_ONCE", "reason": reason}
 

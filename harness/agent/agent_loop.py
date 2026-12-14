@@ -6,6 +6,7 @@ import re
 from typing import Any, Callable, Mapping
 
 from harness.agent.aria_values import current_values, same_value, value_of
+from harness.agent.autopilot import auto_action
 from harness.runtime.memory_schema import normalize_dom_text
 from harness.runtime.types import Snapshot, StepContext
 
@@ -131,6 +132,9 @@ def _problem(action: Mapping[str, Any] | None, snapshot: Snapshot, route: Mappin
                 return (f"«{item.get('name')}» đã được bấm thành công {REPEAT_LIMIT}+ lần gần đây — có vẻ đang lặp. "
                         "Thông tin từ lần mở trước đã nằm trong <room_context>/<verified_facts>; hãy làm BƯỚC TIẾP THEO "
                         "của quy trình (ví dụ mở đồ vật chưa xem, hoặc dùng mã đã có)."), True
+    if atype == "request_handoff" and not any(r.get("autocomplete") == "one-time-code" for r in _visible_refs(snapshot)):
+        return ("'request_handoff' chỉ dùng khi trang ĐANG hiện ô mã xác thực một lần (autocomplete=one-time-code). "
+                "Hiện chưa có ô đó: hãy hoàn tất bước trước (mở khay ví lấy dữ kiện, điền biểu mẫu, thanh toán)."), False
     if atype == "visual_triage_shelf" and not route.get("use_visual_decision"):
         return ("công cụ thị giác chưa bật cho bước này (giá ảnh chưa hiện); hãy bật đèn / đọc tờ dặn trước, "
                 "không chọn mù vật phẩm"), False
@@ -194,6 +198,12 @@ def run_agent_step(
     free = _free_action(snapshot)
     if free is not None:
         return free
+    auto = auto_action(snapshot, route, ctx)
+    if auto is not None:
+        return auto
+    pending = _resume_pending_open(snapshot, ctx)
+    if pending is not None:
+        return pending
 
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     base_text = str(ctx.get("compressed_prompt") or "")
@@ -221,5 +231,38 @@ def run_agent_step(
 
     if action is None or (problem and not soft):
         return {"type": "wait", "reason": "Tự kiểm chưa đạt (" + (problem or "không có hành động")[:120] + ") — quan sát lại"}
+    _remember_blocked_open(action, snapshot, ctx)
     action.setdefault("reason", "run_agent_step")
     return action
+
+
+def _closers(snapshot: Snapshot) -> list[Mapping[str, Any]]:
+    return [r for r in _visible_refs(snapshot) if r.get("role") == "button" and _norm(r.get("name")).startswith("cất lại")]
+
+
+def _remember_blocked_open(action: Mapping[str, Any], snapshot: Snapshot, ctx: Mapping[str, Any]) -> None:
+    """Model muốn mở đồ vật nền phòng khi một cận cảnh đang che: runtime sẽ đóng cận cảnh trước.
+    Ghi nhớ ý định để bước sau mở đúng đồ vật đó ($0) thay vì để model quên và lặp lại."""
+    memory = ctx.get("memory")
+    if not isinstance(memory, dict) or action.get("type") != "click_ref":
+        return
+    item = next((r for r in snapshot.get("refs") or [] if str(r.get("ref")) == str(action.get("ref") or "")), None)
+    if item is None or item.get("region") != "Căn phòng" or not _closers(snapshot):
+        return
+    memory["_pending_open"] = {"name": str(item.get("name") or ""), "step": int(ctx.get("step_index") or 0)}
+
+
+def _resume_pending_open(snapshot: Snapshot, ctx: Mapping[str, Any]) -> dict[str, Any] | None:
+    memory = ctx.get("memory")
+    if not isinstance(memory, dict) or not isinstance(memory.get("_pending_open"), Mapping):
+        return None
+    pending = memory.pop("_pending_open")
+    if int(ctx.get("step_index") or 0) - int(pending.get("step") or 0) > 2 or _closers(snapshot):
+        return None
+    target = [r for r in _visible_refs(snapshot) if r.get("region") == "Căn phòng" and r.get("role") == "button"
+              and r.get("name") == pending.get("name")]
+    if len(target) != 1:
+        return None
+    t = target[0]
+    return {"type": "click_ref", "ref": str(t.get("ref")), "name": str(t.get("name") or ""), "role": "button",
+            "region": "Căn phòng", "reason": "[auto $0] mở tiếp đồ vật đã chọn ở bước trước (cận cảnh che đã được đóng)"}

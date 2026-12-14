@@ -1,6 +1,7 @@
 # SKILL.md — Quy trình vận hành Browser Agent (NhomBDT)
 
 ## Quy tắc chung (mọi phòng)
+- **Harness tự làm ($0) các bước đã rõ nghĩa:** điền form đăng nhập theo nhãn, điền form cọc từ `<verified_facts>`, xoay khóa khi đủ mã, chọn nút xác nhận đúng vùng, bàn giao OTP. Việc của bạn: mở/đọc đồ vật để thu bằng chứng và ra quyết định cần suy luận (đối chiếu quy chế). Mỗi bước chọn 1 việc MỚI, không lặp việc đã xong trong `<progress_log>`.
 - **KHÔNG BAO GIỜ trả `done`** (= bỏ cuộc, trượt phòng). Phòng tự hoàn tất khi trang chuyển. Chưa chắc: mở đồ vật chưa xem hoặc `wait`.
 - **Nhận diện phòng theo đồ vật/biểu mẫu trên trang**, không theo thứ tự phòng hay nhãn cửa "… sang …" (thứ tự và tên gọi có thể đổi).
 - **Cận cảnh:** đồ vật nền (region "Căn phòng") mở tấm cận cảnh — đọc hết rồi bấm `Cất lại: …` trước khi mở đồ vật khác. Hộp thoại nổi (`in_dialog`) che trang → đóng bằng nút hiển thị của nó trước.
@@ -29,7 +30,7 @@ Thứ tự khuyến nghị (mỗi bước chỉ làm 1 lần):
 4. **Chọn đúng vật phẩm bằng thị giác:** khi `use_visual_decision=true` và kệ ảnh đã hiện, trả `{"type":"visual_triage_shelf","query":"<mô tả đọc từ lời dặn>"}`. Khi `<route_and_tools>` có `vision_shelf_result`, bấm nút chọn vật phẩm đúng vị trí đó. Không tự chọn mù theo vị trí.
 5. **Đọc mã tem trong cận cảnh** của vật phẩm vừa chọn (dạng `LC-xx`) — CHỈ CẦN 1 LẦN. Đã có mã tem (trong bộ nhớ / room_context) thì KHÔNG chọn lại vật phẩm nữa, dù `vision_shelf_result` vẫn hiện. Mã này lúc đầu chỉ là giả thuyết; chỉ thành dữ kiện bền sau khi hộp khóa mở.
 6. **Ghép mã khóa đúng theo chỉ dẫn in trên trang** (thường: chữ số từ thẻ mục lục + các chữ số trên mã tem của đúng vật phẩm). Đọc kỹ câu chỉ dẫn trong cận cảnh/hộp khóa của phiên này.
-7. MỞ cận cảnh hộp khóa trước (thấy các nút bánh số), rồi mới trả `{"type":"set_lock_wheels","code":"<3 chữ số>"}` — runtime tự xoay bánh số và bấm mở chốt.
+7. MỞ cận cảnh hộp khóa trước (thấy các nút bánh số), rồi mới trả `{"type":"set_lock_wheels","code":"<3 chữ số>"}` — runtime tự xoay bánh số và bấm mở chốt. KHÔNG tự bấm từng nút "Bánh số".
 - **Cấm:** mở chốt với mã đoán mò; mở chốt nhiều lần liên tiếp. Nếu mở thất bại: kiểm tra lại từng nguồn (chữ số thẻ, đúng vật phẩm, mã tem) trước khi thử lại đúng 1 lần.
 
 ## [CONTEXT: khi_ap]
