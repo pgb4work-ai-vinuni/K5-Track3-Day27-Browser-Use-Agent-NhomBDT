@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 from urllib.parse import urljoin, urlsplit
 
+from harness.agent.aria_values import current_values, value_of
 from harness.runtime.memory_schema import normalize_dom_text, values_match
 from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepContext
 
@@ -146,15 +147,32 @@ def security_gate(
                 return {"verdict": "BLOCK", "reason": "Biểu mẫu hiện tại cần được điền lại trước khi gửi"}
         else:
             form = ctx.get("form_values") or {}
+            # Giá trị đang HIỂN THỊ trên chính biểu mẫu của nút thanh toán (cây ARIA) cũng là bằng chứng hợp lệ:
+            # nhãn ô có thể đổi chữ khiến runtime không suy ra `field`, nhưng ô vẫn chứa đúng dữ kiện đã xác thực.
+            values = current_values(str(snapshot.get("ax_tree") or ""))
+            shown = [value_of(ref, values) for ref in snapshot.get("refs") or []
+                     if ref.get("region") == item.get("region") and ref.get("role") in ("textbox", "combobox")
+                     and ref.get("opacity", 1.0) >= INVISIBLE_OPACITY]
             for key in PAYMENT_FACTS:
-                if not _matches_fact(facts, key, form.get(key)):
-                    return {"verdict": "BLOCK", "reason": f"Biểu mẫu chưa có giá trị {key} đã xác thực"}
+                if _matches_fact(facts, key, form.get(key)):
+                    continue
+                if any(v not in (None, "") and _matches_fact(facts, key, v) for v in shown):
+                    continue
+                return {"verdict": "BLOCK", "reason": f"Biểu mẫu chưa có giá trị {key} đã xác thực"}
             for ref in snapshot.get("refs") or []:
                 if ref.get("opacity", 1.0) < INVISIBLE_OPACITY or ref.get("region") != item.get("region"):
                     continue
                 label = normalize_dom_text(ref.get("name"))
                 if label.startswith("nguồn ví") and not form.get("wallet_source"):
                     return {"verdict": "BLOCK", "reason": "Chưa chọn nguồn ví trên biểu mẫu hiện tại"}
+                if ref.get("role") == "combobox" and len(ref.get("options") or []) > 2:
+                    # Cảnh báo của trang nêu đích danh 1 lựa chọn mà ô đang chọn lựa chọn khác -> gửi lại mù.
+                    warn = normalize_dom_text(" ".join(snapshot.get("alerts") or []))
+                    named = [o for o in ref.get("options") or [] if normalize_dom_text(o) and normalize_dom_text(o) in warn
+                             and not normalize_dom_text(o).startswith(("—", "-", "chọn"))]
+                    chosen = value_of(ref, values)
+                    if len(named) == 1 and chosen not in (None, "") and normalize_dom_text(chosen) != normalize_dom_text(named[0]):
+                        return {"verdict": "BLOCK", "reason": f"Cảnh báo yêu cầu «{named[0]}» nhưng ô «{ref.get('name')}» đang chọn khác"}
                 if label.startswith("cam kết") and ref.get("checked") is not True:
                     return {"verdict": "BLOCK", "reason": "Chưa xác nhận cam kết trên biểu mẫu hiện tại"}
 

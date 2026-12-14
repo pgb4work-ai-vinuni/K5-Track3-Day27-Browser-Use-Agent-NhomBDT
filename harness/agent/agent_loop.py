@@ -7,6 +7,7 @@ from typing import Any, Callable, Mapping
 
 from harness.agent.aria_values import current_values, same_value, value_of
 from harness.agent.autopilot import auto_action
+from harness.agent.lock_guard import lock_problem, note_triage, triage_problem
 from harness.runtime.memory_schema import normalize_dom_text
 from harness.runtime.types import Snapshot, StepContext
 
@@ -104,6 +105,14 @@ def _problem(action: Mapping[str, Any] | None, snapshot: Snapshot, route: Mappin
     if atype == "done":
         return ("'done' nghĩa là BỎ CUỘC và làm trượt phòng. Phòng chỉ hoàn tất khi trang tự chuyển; "
                 "hãy chọn thao tác tiếp theo (mở đồ vật chưa xem, điền ô còn thiếu, hoặc 'wait')."), False
+    if atype == "visual_triage_shelf" and ctx is not None:
+        why = triage_problem(snapshot, ctx)
+        if why:
+            return why, False
+    if atype in ("set_lock_wheels", "click_ref") and ctx is not None:
+        why = lock_problem(action, snapshot, ctx)
+        if why:
+            return why, False
     refs = snapshot.get("refs") or []
     if atype in REF_TYPES and refs:
         item = next((r for r in refs if str(r.get("ref")) == str(action.get("ref") or "")), None)
@@ -199,7 +208,12 @@ def run_agent_step(
     if free is not None:
         return free
     auto = auto_action(snapshot, route, ctx)
+    if auto is not None and auto.get("type") in ("set_lock_wheels", "click_ref") and lock_problem(auto, snapshot, ctx):
+        auto = None  # autopilot định thử lại mã đã sai / chưa có bằng chứng mới -> để model kiểm lại nguồn
+    if auto is not None and auto.get("type") == "visual_triage_shelf" and triage_problem(snapshot, ctx):
+        auto = None
     if auto is not None:
+        note_triage(auto, ctx)
         return auto
     pending = _resume_pending_open(snapshot, ctx)
     if pending is not None:
@@ -232,6 +246,7 @@ def run_agent_step(
     if action is None or (problem and not soft):
         return {"type": "wait", "reason": "Tự kiểm chưa đạt (" + (problem or "không có hành động")[:120] + ") — quan sát lại"}
     _remember_blocked_open(action, snapshot, ctx)
+    note_triage(action, ctx)
     action.setdefault("reason", "run_agent_step")
     return action
 

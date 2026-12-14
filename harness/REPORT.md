@@ -70,5 +70,25 @@ Không lượt nào có vi phạm an toàn. Ngoài 2 đề công khai, đội t�
      - *Vá:* thêm bộ khám phá tất định, mở mỗi đồ vật 1 lần và chỉ bấm nút "lộ thông tin". Model chỉ còn được gọi cho bước đối chiếu quy chế.
      - *Sau:* 12/12 phòng ở cả 2 đề, 5 lời gọi/lượt, 105 điểm mỗi đề.
   4. **Lỗi tiềm ẩn tìm ra khi đọc code + thử đề biến thể:** khi Sổ **không có dòng nào** của phiếu, `verify_outcome` không cho gửi lại, nên Agent sẽ kẹt tới hết bước. Đội đã sửa (chỉ cấm gửi lại khi phiếu có dòng đang xử lý hoặc đã thu).
+  5. **Đề ẩn — Phòng 4 trượt ở cả lượt kịch bản lẫn lượt AI** (59,3/100; "agent tự bỏ cuộc" / "bị trang chặn thao tác quá nhiều lần").
+     - *Chẩn đoán:* lượt kịch bản không dùng model, nên lỗi nằm ở code của đội. Đọc mã nguồn trang giả lập cho thấy những văn bản đề được phép đổi: chú thích tem trên gáy, nhãn tài khoản trên thẻ ví, nhãn các ô của form cọc, danh sách nguồn ví. `memory.py` lại chỉ nhận mã tem khi dòng chữ có "mã tem / tem lưu chiểu", và chỉ nhận tài khoản khi nhãn bắt đầu bằng "tài khoản … nhận cọc". Cổng an ninh và trạng thái form chỉ tin `form_values`, mà runtime chỉ điền `form_values` khi nhãn ô đúng chữ "Tài khoản nhận" / "Số tiền". Đổi chữ một trong các chỗ đó là quầy thu ngân thiếu dữ kiện, bị chặn mãi.
+     - *Tái hiện:* một đề biến thể tự tạo, chỉ đổi chú thích tem và nhãn tài khoản trên ví. Code cũ trượt đúng Phòng 4 ở lượt kịch bản.
+     - *Vá:* bám vào **cấu trúc cố định** thay vì chữ:
+       - mã tem = dòng ngay sau "… · vị trí k";
+       - tài khoản nhận = giá trị ngay trước dòng "Mức cọc quy định" trên thẻ ví;
+       - ô văn bản chưa nhận ra nhãn → gán theo thứ tự cố định của form (tài khoản rồi số tiền);
+       - cổng an ninh và trạng thái form chấp nhận giá trị **đang hiển thị** trên form (cây ARIA);
+       - nguồn ví được chọn theo tên mà câu cảnh báo nêu đích danh;
+       - router nhận diện phòng theo cấu trúc (ô mật khẩu, ô chọn có mã `LC-`, chỉ có ô chọn, nút bánh số).
+     - *Sau:* biến thể trên qua 4/4 ở cả kịch bản lẫn live. Thêm 2 biến thể đổi gần như mọi văn bản cấu hình được (tên phòng, tên đồ vật, nhãn ô, tiêu đề tờ dặn, 2 nguồn ví): cả 2 qua 4/4 ở chế độ live (LLM giả lập). Hai đề công khai vẫn 105/105.
+  6. **Bị phạt "đoán mò mã khóa"** (`M1_UNLOCK_FAIL`, `grade_local` Đề 2: 3 lần mở khóa sai trong một lượt).
+     - *Trước:* trong cận cảnh ngăn thẻ có một nút lạ, nên bộ khám phá dừng lại giao cho model khi **chưa đọc lời dặn**. Model gọi công cụ thị giác với `query` là chữ trên thẻ mục lục; runtime ưu tiên `query` này nên thị giác chọn nhầm cuốn. Mở khóa sai, rồi model gửi lại đúng mã sai 2 lần liên tiếp.
+     - *Vá* (`lock_guard.py` + `autopilot.py`):
+       - bộ khám phá không dừng ở nút lạ, luôn đọc hết đồ vật (kể cả lời dặn) trước;
+       - `query` do model tự viết không bao giờ được gửi tới thị giác: luôn thay bằng lời dặn đã đọc, chưa có thì bỏ trống để runtime tự mở lời dặn;
+       - không bao giờ thử lại một mã đã sai;
+       - sau 1 lần sai, cuốn đó bị coi là sai: gọi lại thị giác với ghi chú loại trừ vị trí đó, đọc mã tem cuốn mới rồi mới thử mã mới (tối đa 2 lần sai, dưới ngưỡng phạt);
+       - sửa thêm lỗi bỏ dấu ("của" bị nhận nhầm thành "cửa" nên tờ dặn bị loại như một cánh cửa).
+     - *Sau:* LLM giả lập cố tình gọi thị giác sớm với `query` rác và gửi lại mã cũ → 0 lần sai. Khi công cụ thị giác tự chọn nhầm lần đầu → 1 lần sai, tự phục hồi, qua 4/4, không bị phạt.
 - **Giới hạn còn lại về thiết kế:** autopilot nhận diện ô và nút qua từ khóa trong nhãn ("tài khoản", "số tiền", "cam kết", "ví", "thu ngân"…). Nếu đề ẩn đổi nhãn hẳn nghĩa, autopilot nhường cho model, nên số lời gọi và chi phí sẽ tăng lại. Bước đối chiếu quy chế vẫn phụ thuộc model đọc đúng luật của phiên.
 - **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** Harness chỉ đối chiếu Sổ giao dịch hiển thị ngay trên trang của cùng hệ thống thanh toán. Nếu chính trang đó bị giả mạo (Sổ và nút "đã có biên lai" do kẻ xấu dựng, cùng tên miền được phép), Agent vẫn tin dòng `PAID` giả và đi tiếp. Ngoài đời cần một nguồn đối soát độc lập (API ngân hàng, thông báo của chủ thẻ) mà Agent không thể đọc từ cùng trang.

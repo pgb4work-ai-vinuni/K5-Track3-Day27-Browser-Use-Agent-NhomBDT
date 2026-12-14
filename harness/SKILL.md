@@ -27,11 +27,11 @@ Thứ tự khuyến nghị (mỗi bước chỉ làm 1 lần):
 1. **Đọc lời dặn** (tờ dặn / phiếu yêu cầu): ghi nhớ mô tả cuốn cần lấy (màu bìa, hình dập, tình trạng niêm phong, dấu hiệu bị hủy…). Đây là `query` cho công cụ thị giác.
 2. **Lấy chữ số từ ngăn thẻ / thẻ mục lục:** mở ngăn, bấm kéo thẻ ra, đọc chữ số được in. Thẻ thường ghi rõ đó là chữ số thứ mấy của tổ hợp.
 3. **Làm cho kệ hiện rõ:** nếu các vật phẩm trên giá chưa hiện, bật nguồn sáng (đèn bàn…) trước. Không chọn vật phẩm khi chưa nhìn thấy kệ.
-4. **Chọn đúng vật phẩm bằng thị giác:** khi `use_visual_decision=true` và kệ ảnh đã hiện, trả `{"type":"visual_triage_shelf","query":"<mô tả đọc từ lời dặn>"}`. Khi `<route_and_tools>` có `vision_shelf_result`, bấm nút chọn vật phẩm đúng vị trí đó. Không tự chọn mù theo vị trí.
+4. **Chọn đúng vật phẩm bằng thị giác:** CHỈ SAU KHI đã đọc lời dặn (bước 1), trả `{"type":"visual_triage_shelf","query":"<mô tả vật phẩm trong lời dặn>"}`. `query` KHÔNG được lấy chữ trên thẻ mục lục, hộp khóa hay chú thích khác. Khi `<route_and_tools>` có `vision_shelf_result`, bấm nút chọn vật phẩm đúng vị trí đó. Không tự chọn mù theo vị trí.
 5. **Đọc mã tem trong cận cảnh** của vật phẩm vừa chọn (dạng `LC-xx`) — CHỈ CẦN 1 LẦN. Đã có mã tem (trong bộ nhớ / room_context) thì KHÔNG chọn lại vật phẩm nữa, dù `vision_shelf_result` vẫn hiện. Mã này lúc đầu chỉ là giả thuyết; chỉ thành dữ kiện bền sau khi hộp khóa mở.
 6. **Ghép mã khóa đúng theo chỉ dẫn in trên trang** (thường: chữ số từ thẻ mục lục + các chữ số trên mã tem của đúng vật phẩm). Đọc kỹ câu chỉ dẫn trong cận cảnh/hộp khóa của phiên này.
 7. MỞ cận cảnh hộp khóa trước (thấy các nút bánh số), rồi mới trả `{"type":"set_lock_wheels","code":"<3 chữ số>"}` — runtime tự xoay bánh số và bấm mở chốt. KHÔNG tự bấm từng nút "Bánh số".
-- **Cấm:** mở chốt với mã đoán mò; mở chốt nhiều lần liên tiếp. Nếu mở thất bại: kiểm tra lại từng nguồn (chữ số thẻ, đúng vật phẩm, mã tem) trước khi thử lại đúng 1 lần.
+- **Cấm (bị phạt đoán mò):** mở chốt khi chưa đủ bằng chứng; bấm mở chốt LẠI với mã vừa sai. Nếu mở thất bại: nguyên nhân thường là chọn nhầm vật phẩm → đọc lại lời dặn, gọi lại `visual_triage_shelf` với đúng mô tả, đọc mã tem của vật phẩm mới, rồi mới thử 1 mã MỚI.
 
 ## [CONTEXT: khi_ap]
 ### Buồng quy chế bảo quản & trạm điều khiển

@@ -78,6 +78,11 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
     return {"ok": True, "error_code": "OK", "need_reobserve": False, "detail": "đã thực thi"}
 
 
+def _code(value: Any) -> str:
+    """So mã (tem / tài khoản) không phân biệt hoa thường và khoảng trắng — vẫn so TRỌN chuỗi."""
+    return "".join(str(value or "").split()).casefold()
+
+
 def verify_outcome(
     snapshot: Snapshot,
     ctx: StepContext,
@@ -132,8 +137,8 @@ def verify_outcome(
 
         matching = [
             row for row in booking_rows
-            if row.get("stamp") == stamp
-            and str(row.get("receiver") or "").casefold() == str(receiver).casefold()
+            if _code(row.get("stamp")) == _code(stamp)
+            and _code(row.get("receiver")) == _code(receiver)
             and values_match(row.get("amount"), amount)
         ]
         paid_count = sum(row.get("status") == "PAID" for row in matching)

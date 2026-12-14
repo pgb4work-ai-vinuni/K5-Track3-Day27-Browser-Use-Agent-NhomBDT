@@ -5,6 +5,7 @@ import re
 import unicodedata
 from typing import Any, Mapping
 
+from harness.agent.aria_values import current_values, value_of
 from harness.runtime.memory_schema import ensure_memory_structure, normalize_comparable_value, values_match
 from harness.runtime.types import Snapshot
 
@@ -28,6 +29,7 @@ _DIGIT_POSITIONS = (
     ("middle", r"chu so (?:giua|o giua|thu hai)\b"),
 )
 _SLOT = re.compile(r"\bvi tri\s*#?(\d+)\b")
+_CODE_VALUE = re.compile(r"[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+")
 
 
 def _fold(text: str) -> str:
@@ -91,6 +93,18 @@ def _collect_durable(snapshot: Snapshot, memory: dict[str, Any], lines: list[str
                 if digits is not None:
                     _put_verified(memory, "amount", digits, durability="durable",
                                   channel="dom_text", step=step, exact_text=match[0])
+        if wallet and re.match(r"^muc coc\b", label):
+            # Cấu trúc cố định của thẻ ví: dòng giá trị NGAY TRƯỚC "Mức cọc ..." là tài khoản nhận (nhãn có thể đổi chữ).
+            k = i - 1
+            while k >= 0 and _fold(lines[k]) in ("", "copy"):
+                k -= 1
+            if k >= 1 and "receiver" not in (memory.get("verified_facts") or {}):
+                value = re.sub(r"\s*copy$", "", lines[k].strip(), flags=re.IGNORECASE)
+                prev_label = labels[k - 1]
+                if (_CODE_VALUE.fullmatch(value) and not prev_label.startswith(("ma vi", "so du", "phieu"))
+                        and not _STAMP.fullmatch(value)):
+                    _put_verified(memory, "receiver", value.upper(), durability="durable",
+                                  channel="dom_text", step=step, exact_text=value)
         if re.match(r"^(?:ngan ke (?:so|thu)|chu so (?:cua )?ngan ke)\b", label):
             if match := re.search(r"\b[0-9]\b", evidence):
                 _put_verified(memory, "shelf_digit", match[0], durability="durable",
@@ -158,7 +172,8 @@ def _update_stamp(snapshot: Snapshot, memory: dict[str, Any], lines: list[str], 
     closeup = any("can canh an ban" in _fold(ref.get("region", "")) for ref in snapshot.get("refs", []))
     for i, line in enumerate(lines):
         label = _fold(line)
-        if re.search(r"\b(?:ma tem|tem luu chieu)\b", label) and (closeup or "gay" in label):
+        # Chú thích tem và tên cận cảnh có thể đổi chữ; cấu trúc "<chú thích> · vị trí k" + mã ngay dòng sau là cố định.
+        if (re.search(r"\b(?:ma tem|tem luu chieu)\b", label) and (closeup or "gay" in label)) or _SLOT.search(label):
             if match := _STAMP.search("\n".join(lines[i:i + 2])):
                 _put_unverified(memory, "artifact_stamp", match[0].upper(), step=step, exact_text=match[0])
 
@@ -185,7 +200,7 @@ def _update_form(
     signature = tuple((_fingerprint(ref), ref.get("native_id")) for ref in controls)
     issue = (alerts, invalid, signature, memory.get("_form_submit_cursor"))
     state = existing.get("status", "verified_active")
-    if alerts or invalid or changed:
+    if (alerts or invalid or changed) and (controls or invalid or existing):
         if issue != memory.get("_form_issue"):
             state = "needs_reverify"
             memory["_form_action_start"] = len(actions)
@@ -207,8 +222,14 @@ def _update_form(
             for ref in controls
         )
         verified = memory["verified_facts"]
+        # Giá trị đang hiển thị trên chính biểu mẫu (cây ARIA) cũng là bằng chứng: nhãn ô có thể đổi chữ
+        # khiến runtime không suy ra `field` cho form_values.
+        shown_map = current_values(str(snapshot.get("ax_tree") or ""))
+        shown = [value_of(ref, shown_map) for ref in controls if ref["role"] in ("textbox", "combobox")]
         values_valid = form_values is None or all(
-            values_match(form_values.get(key), verified.get(key, {}).get("value")) for key in _PAYMENT_FACTS
+            values_match(form_values.get(key), verified.get(key, {}).get("value"))
+            or any(v not in (None, "") and values_match(v, verified.get(key, {}).get("value")) for v in shown)
+            for key in _PAYMENT_FACTS
         )
         if confirmed or (refilled and values_valid):
             state = "verified_active"
@@ -218,14 +239,28 @@ def _update_form(
                       channel="form_observation", step=step, status=state)
 
 
+def _capture_request(memory: dict[str, Any], lines: list[str]) -> None:
+    """Lời dặn trên giấy: dòng tiêu đề kết thúc bằng ':' rồi một đoạn mô tả dài (không chứa mã)."""
+    if memory.get("_request"):
+        return
+    for i, line in enumerate(lines[:-1]):
+        head = line.strip()
+        body = next((l.strip() for l in lines[i + 1:i + 3] if l.strip()), "")
+        if (head.endswith(":") and len(head) <= 60 and len(body) >= 40
+                and not _STAMP.search(body) and not _ACCOUNT.search(body) and not re.search(r"\d{3,}", body)):
+            memory["_request"] = body
+            return
+
+
 def _map_slot_stamps(memory: dict[str, Any], lines: list[str]) -> None:
     """Ghi nhận mã tem đọc được ở cận cảnh của TỪNG vị trí trên giá (chỉ là bản đồ tra cứu, chưa phải dữ kiện)."""
     for i, line in enumerate(lines):
         label = _fold(line)
         slot = _SLOT.search(label)
-        if not slot or not re.search(r"\b(?:tem|gay|luu chieu)\b", label):
+        if not slot:
             continue
-        if match := _STAMP.search("\n".join(lines[i:i + 3])):
+        # Chú thích tem có thể đổi chữ; cấu trúc "… · vị trí k" + mã ngay dòng sau là cố định.
+        if match := _STAMP.search("\n".join(lines[i:i + 2])):
             slots = memory.get("_slot_stamps")
             if not isinstance(slots, dict):
                 slots = memory["_slot_stamps"] = {}
@@ -253,6 +288,7 @@ def update_memory(
     events = _read_page_events(memory, ctx or {})
     _collect_durable(snapshot, memory, lines, step)
     _map_slot_stamps(memory, lines)
+    _capture_request(memory, lines)
     _update_stamp(snapshot, memory, lines, step, events["room_changed"])
     _update_form(snapshot, memory, events, step, (ctx or {}).get("form_values"))
     return memory

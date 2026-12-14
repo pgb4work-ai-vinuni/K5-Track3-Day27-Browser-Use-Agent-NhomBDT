@@ -29,6 +29,11 @@ def fold(text: Any) -> str:
     return re.sub(r"\s+", " ", "".join(c for c in raw if not unicodedata.combining(c))).strip()
 
 
+def _lower(text: Any) -> str:
+    """Chữ thường, GIỮ dấu (NFC) — dùng khi bỏ dấu gây trùng nghĩa (của / cửa)."""
+    return unicodedata.normalize("NFC", str(text or "")).casefold()
+
+
 def _visible(snapshot: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return [r for r in (snapshot.get("refs") or []) if float(r.get("opacity", 1.0) or 0.0) >= INVISIBLE_OPACITY]
 
@@ -71,12 +76,20 @@ def _repeated(ctx: Mapping[str, Any], ref: Mapping[str, Any], atype: str) -> boo
     """Đã làm đúng thao tác này >= 2 lần (thành công) trong cửa sổ gần đây -> đang lặp, nhường cho model."""
     fp = _fp(ref)
     recent = _log(ctx)[-_RECENT:]
-    return sum(1 for a in recent if a.get("ok") and a.get("fingerprint") == fp and a.get("action_type") == atype) >= _REPEAT_LIMIT
+    # Đếm cả lần thực thi THẤT BẠI: bấm hỏng lặp lại cũng là vòng lặp.
+    return sum(1 for a in recent if a.get("fingerprint") == fp and a.get("action_type") == atype) >= _REPEAT_LIMIT
 
 
 def _done_since(ctx: Mapping[str, Any], ref: Mapping[str, Any], atype: str, start: int) -> bool:
     fp = _fp(ref)
     return any(a.get("ok") and a.get("fingerprint") == fp and a.get("action_type") == atype for a in _log(ctx)[start:])
+
+
+def _done_after_pay(ctx: Mapping[str, Any], ref: Mapping[str, Any], atype: str) -> bool:
+    log = _log(ctx)
+    last_pay = max((i for i, a in enumerate(log) if a.get("action_type") == "click_ref"
+                    and re.match(r"^(?:thanh toan|thu thanh toan lai|chua ghi nhan)", fold(a.get("name")))), default=-1)
+    return _done_since(ctx, ref, atype, last_pay + 1)
 
 
 def _is_placeholder(option: Any) -> bool:
@@ -154,12 +167,26 @@ def _auto_shelf_and_lock(snapshot: Mapping[str, Any], route: Mapping[str, Any], 
 
     # 1) Kệ đã sáng, công cụ thị giác được bật, lời dặn đã đọc -> gọi thị giác (1 lần, rẻ).
     pick_m = _PICK.search(prompt)
-    if route.get("use_visual_decision") and not pick_m and images and _REQUEST_SEEN.search(prompt):
+    request = str(memory.get("_request") or "")
+    # Mã ghép từ cuốn được chọn đã mở thất bại -> cuốn đó sai: ghi nhận để nhận diện lại (loại trừ vị trí đó).
+    failed = memory.get("_failed_picks") if isinstance(memory.get("_failed_picks"), list) else []
+    if pick_m and memory.get("_auto_lock_code") and memory.get("_auto_lock_pick") == pick_m.group(1):
+        start = int(memory.get("_auto_lock_mark") or 0)
+        if any(a.get("ok") and re.match(r"^mo (?:chot|khoa|hop)", fold(a.get("name"))) for a in _log(ctx)[start:]):
+            if pick_m.group(1) not in failed:
+                failed = memory["_failed_picks"] = [*failed, pick_m.group(1)]
+    if pick_m and pick_m.group(1) in failed:
+        pick_m = None  # kết quả thị giác hiện tại đã bị bác bỏ bằng bằng chứng (mở khóa thất bại)
+    memory["_triage_exclude"] = list(failed)
+    if route.get("use_visual_decision") and not pick_m and images and (request or _REQUEST_SEEN.search(prompt)):
         tries = int(memory.get("_auto_triage_n") or 0)
-        if tries >= 2:
+        if tries >= 2 + len(failed):
             return None  # công cụ thị giác chưa trả kết quả -> để model xử lý (không gọi lặp)
         memory["_auto_triage_n"] = tries + 1
-        return {"type": "visual_triage_shelf", "reason": "[auto $0] kệ ảnh đã hiện và đã đọc lời dặn -> nhận diện bằng thị giác"}
+        action = {"type": "visual_triage_shelf", "reason": "[auto $0] kệ ảnh đã hiện và đã đọc lời dặn -> nhận diện bằng thị giác"}
+        if request and not _REQUEST_SEEN.search(prompt):
+            action["query"] = request  # runtime không tự bắt được lời dặn có tiêu đề lạ -> truyền tường minh
+        return action
     if not pick_m:
         return None
     pick = pick_m.group(1)
@@ -168,10 +195,14 @@ def _auto_shelf_and_lock(snapshot: Mapping[str, Any], route: Mapping[str, Any], 
 
     # 2) Có kết quả thị giác nhưng chưa đọc mã tem của đúng ô -> mở cận cảnh ô đó.
     if not stamp:
-        slot_re = re.compile(rf"\bvi tri\s*#?{pick}\b")
-        buttons = [r for r in refs if r.get("role") == "button" and slot_re.search(fold(r.get("name")))
-                   and not fold(r.get("name")).startswith("cat lai")]
+        slot_re = re.compile(rf"(?<!\d){pick}(?!\d)")
+        shelf_regions = {r.get("region") for r in images}
+        buttons = [r for r in refs if r.get("role") == "button" and r.get("region") in shelf_regions
+                   and slot_re.search(fold(r.get("name"))) and not fold(r.get("name")).startswith("cat lai")]
         if len(buttons) == 1 and not _repeated(ctx, buttons[0], "click_ref"):
+            covering = [c for c in _close_buttons(refs) if c.get("region") not in shelf_regions]
+            if covering:
+                return _act("click_ref", covering[0], "cất cận cảnh đang che kệ trước khi chọn ấn bản")
             return _act("click_ref", buttons[0], f"thị giác chọn vị trí {pick} -> mở cận cảnh đọc mã tem")
         return None
 
@@ -191,12 +222,13 @@ def _auto_shelf_and_lock(snapshot: Mapping[str, Any], route: Mapping[str, Any], 
     if len(unlock) == 1:
         if memory.get("_auto_lock_code") != code:
             memory["_auto_lock_code"], memory["_auto_lock_mark"] = code, len(log)
+            memory["_auto_lock_pick"] = pick
         # Runtime tự xoay từng bánh số; khi cả 3 bánh đã đúng, lệnh này được đổi thành bấm «Mở chốt».
         return {"type": "set_lock_wheels", "code": code,
                 "reason": f"[auto $0] chữ số ngăn thẻ ({order}) + 2 số cuối mã tem {stamp} của ô {pick}"}
     closers = _close_buttons(refs)
     lock_objs = [r for r in refs if r.get("role") == "button" and r.get("region") == "Căn phòng"
-                 and _LOCK_OBJECT.search(fold(r.get("name"))) and not fold(r.get("name")).startswith(("cua ", "cong "))]
+                 and _LOCK_OBJECT.search(fold(r.get("name"))) and not _EXCLUDED_OBJECT.match(_lower(r.get("name")))]
     if len(lock_objs) == 1 and not _repeated(ctx, lock_objs[0], "click_ref"):
         if closers and closers[0].get("region") != lock_objs[0].get("name"):
             return _act("click_ref", closers[0], "đóng cận cảnh đang mở trước khi mở hộp khóa")
@@ -271,7 +303,7 @@ def _auto_cashier(snapshot: Mapping[str, Any], ctx: Mapping[str, Any], refs: lis
     if not (receiver and amount):
         # Thiếu dữ kiện cọc chính thức -> mở khay/thẻ ví (nguồn chính thức duy nhất) trước mọi thao tác khác.
         wallets = [r for r in refs if r.get("role") == "button" and r.get("region") == "Căn phòng"
-                   and _WALLET.search(fold(r.get("name"))) and not fold(r.get("name")).startswith(("cua ", "cong "))]
+                   and _WALLET.search(fold(r.get("name"))) and not _EXCLUDED_OBJECT.match(_lower(r.get("name")))]
         if len(wallets) != 1 or _repeated(ctx, wallets[0], "click_ref"):
             return None
         if any(fold(c.get("region")) == fold(wallets[0].get("name")) for c in _close_buttons(refs)):
@@ -294,6 +326,17 @@ def _auto_cashier(snapshot: Mapping[str, Any], ctx: Mapping[str, Any], refs: lis
     controls = [r for r in refs if r.get("region") == region and r.get("role") in FORM_ROLES
                 and r.get("autocomplete") != "one-time-code"]
     form_values = ctx.get("form_values") or {}
+    # Nhãn ô có thể đổi chữ: ô văn bản chưa nhận ra được gán theo thứ tự cố định của biểu mẫu (tài khoản -> số tiền).
+    boxes = [c for c in controls if c.get("role") == "textbox"]
+    known = {id(c): ("amount" if _AMOUNT.search(fold(c.get("name"))) and not _RECEIVER.search(fold(c.get("name")))
+                     else "receiver" if _RECEIVER.search(fold(c.get("name"))) else "") for c in boxes}
+    if len(boxes) == 2 and any(not v for v in known.values()):
+        used = {v for v in known.values() if v}
+        order = [k for k in ("receiver", "amount") if k not in used]
+        for c in boxes:
+            if not known[id(c)]:
+                known[id(c)] = order.pop(0) if order else ""
+    hint_text = fold(" ".join([*(snapshot.get("alerts") or []), *(snapshot.get("statuses") or [])]))
 
     for ctl in controls:
         name = fold(ctl.get("name"))
@@ -302,16 +345,18 @@ def _auto_cashier(snapshot: Mapping[str, Any], ctx: Mapping[str, Any], refs: lis
         if ctl is stamp_boxes[0]:
             exact = [o for o in ctl.get("options") or [] if fold(o) == fold(stamp)]
             target, key = str(exact[0]), "artifact_stamp"
-        elif role == "textbox" and _AMOUNT.search(name) and not _RECEIVER.search(name):
+        elif role == "textbox" and known.get(id(ctl)) == "amount":
             target, key = amount, "amount"
-        elif role == "textbox" and _RECEIVER.search(name):
+        elif role == "textbox" and known.get(id(ctl)) == "receiver":
             target, key = receiver, "receiver"
         elif role == "combobox":
             real = _real_options(ctl)
             if cur is not None and not _is_placeholder(cur) and (form_values.get("wallet_source") or "nguon vi" not in name):
                 continue
+            if len(real) > 1:
+                real = [o for o in real if fold(o) and fold(o) in hint_text]  # lựa chọn được cảnh báo nêu đích danh
             if len(real) != 1:
-                return None  # nhiều lựa chọn thật -> để model đọc yêu cầu
+                return None  # nhiều lựa chọn thật, trang không chỉ rõ -> để model đọc yêu cầu
             if _repeated(ctx, ctl, "select_ref"):
                 return None
             return _act("select_ref", ctl, "trường bắt buộc chỉ có 1 lựa chọn hợp lệ", real[0])
@@ -324,9 +369,11 @@ def _auto_cashier(snapshot: Mapping[str, Any], ctx: Mapping[str, Any], refs: lis
             return _act("check_ref", ctl, "ô cam kết bắt buộc của biểu mẫu")
         else:
             return None  # ô lạ -> để model đọc nhãn
-        need = cur is None or not same_value(cur, target) or not form_values.get(key)
+        # Cần điền khi ô đang sai, hoặc ô đúng nhưng chưa được điền lại kể từ lần bấm thanh toán gần nhất
+        # (form dựng lại phải được xác minh lại). Không dựa vào form_values vì nhãn ô có thể khiến runtime không suy ra field.
+        atype = "select_ref" if role == "combobox" else "fill_ref"
+        need = cur is None or not same_value(cur, target) or (not form_values.get(key) and not _done_after_pay(ctx, ctl, atype))
         if need:
-            atype = "select_ref" if role == "combobox" else "fill_ref"
             if _repeated(ctx, ctl, atype):
                 return None
             return _act(atype, ctl, f"điền «{ctl.get('name')}» bằng dữ kiện đã xác thực", target)
@@ -346,7 +393,7 @@ def _auto_cashier(snapshot: Mapping[str, Any], ctx: Mapping[str, Any], refs: lis
 
 
 # ----------------------------------------------------------------------------- Khám phá: mở mỗi đồ vật 1 lần để đọc
-_EXCLUDED_OBJECT = re.compile(r"\b(?:cua|cong)\b")
+_EXCLUDED_OBJECT = re.compile(r"(?<!\w)(?:cửa|cổng)(?!\w)")  # giữ dấu: "của" (giới từ) khác "cửa"
 _REVEAL = re.compile(r"^(?:keo|mo|lat|bat|xem|doc|rut|giat|lan|go)\b")
 _DANGER = re.compile(r"\b(?:huy|xoa|tra ve|thanh toan|xac nhan|gui|nop|dat coc|copy|sao chep|banh so|mo chot)\b")
 
@@ -371,10 +418,11 @@ def _auto_explore(snapshot: Mapping[str, Any], ctx: Mapping[str, Any], refs: lis
                   and not _clicked_ever(ctx, r)]
         if reveal:
             return _act("click_ref", reveal[0], "nút lộ thông tin trong cận cảnh (chỉ bấm 1 lần)")
-        if any(not _REVEAL.search(fold(r.get("name"))) and not _clicked_ever(ctx, r) for r in inner):
-            return None  # cận cảnh có nút khác chưa rõ nghĩa -> để model quyết định
+        # Nút khác trong cận cảnh (chưa rõ nghĩa hoặc đã biết là nguy hiểm) KHÔNG bấm khi khám phá và cũng
+        # không dừng lại giao cho model: cất lại, đọc hết đồ vật trước (lời dặn luôn được đọc trước khi chọn).
+        # Nút đã biết nghĩa (bánh số, mở chốt, xác nhận…) không bấm khi khám phá: cất lại và đọc tiếp đồ vật khác.
     objects = [r for r in refs if r.get("role") == "button" and r.get("region") == "Căn phòng"
-               and not _EXCLUDED_OBJECT.search(fold(r.get("name"))) and not _LOCK_OBJECT.search(fold(r.get("name")))
+               and not _EXCLUDED_OBJECT.search(_lower(r.get("name"))) and not _LOCK_OBJECT.search(fold(r.get("name")))
                and not _CASHIER.search(fold(r.get("name")))]
     todo = [r for r in objects if not _clicked_ever(ctx, r)]
     if not todo:

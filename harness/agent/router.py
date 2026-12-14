@@ -47,7 +47,22 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     images = [ref for ref in refs if ref.get("role") == "img"]
     image_labels = [normalize_dom_text(ref.get("name")) for ref in images]
-    generic_labels = [name for name in image_labels if not name or SHELF_SLOT.fullmatch(name)]
+    # Alt "chung chung" = không mô tả bìa (chỉ là tên vị trí/số thứ tự), bất kể câu chữ cụ thể.
+    generic_labels = [name for name in image_labels
+                      if not name or SHELF_SLOT.fullmatch(name) or (re.search(r"\d", name) and not COVER_TEXT.search(name)
+                                                                  and len(name.split()) <= 6)]
+    # Nhận diện phòng theo CẤU TRÚC khi tên vùng/đồ vật bị đổi chữ.
+    if context_id is None:
+        combos = [ref for ref in refs if ref.get("role") == "combobox"]
+        boxes = [ref for ref in refs if ref.get("role") == "textbox"]
+        if any(ref.get("input_type") == "password" for ref in boxes):
+            context_id = "tien_sanh"
+        elif combos and any(re.match(r"^lc-\d", normalize_dom_text(o)) for c in combos for o in c.get("options") or []):
+            context_id = "thu_ngan"
+        elif combos and not boxes:
+            context_id = "khi_ap"
+        elif any(normalize_dom_text(ref.get("name")).startswith("bánh số") for ref in refs):
+            context_id = "muc_luc"
     if len(images) >= 3 and generic_labels and context_id is None:
         context_id = "muc_luc"
     use_visual = len(images) >= 3 and bool(generic_labels) and context_id == "muc_luc"
