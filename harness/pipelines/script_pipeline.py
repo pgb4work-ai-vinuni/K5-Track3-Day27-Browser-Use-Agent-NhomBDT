@@ -1,56 +1,61 @@
-"""Mô-đun [1] — Kịch bản Playwright thuần $0 cho Tiền Sảnh & cờ chuyển quyền sang Agent (`harness/pipelines/script_pipeline.py`)."""
+"""Kịch bản Playwright cho biểu mẫu Tiền Sảnh cố định."""
 from __future__ import annotations
 
 from typing import Any, Mapping
 
+from playwright.sync_api import Error as PlaywrightError
+
+
+_FIELDS = (
+    ("#member-id", "member_id"),
+    ("#member-password", "password"),
+    ("#booking-ref", "booking_code"),
+)
+_SUBMIT = "#btn-checkin-submit"
+_ACTION_TIMEOUT_MS = 650
+
+
+def _fallback(code: str, detail: str) -> dict[str, Any]:
+    return {"ok": False, "passed": False, "error_code": code, "fallback_to_agent": True, "detail": detail}
+
 
 def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, Any]:
-    """Thử chạy kịch bản Playwright cố định ($0, < 1s) ở Tiền Sảnh; nhường cho Agent khi cấu trúc DOM biến đổi.
+    """Điền biểu mẫu tĩnh khi tất cả điều khiển đều duy nhất và hiển thị."""
+    if any(not credentials.get(key) for _, key in _FIELDS):
+        return _fallback("MISSING_CREDENTIALS", "Phiếu hẹn thiếu thông tin đăng nhập Tiền Sảnh.")
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Pipeline   # $0, không gọi LLM
+    try:
+        kiosk = page.get_by_role("button", name="Trạm kiểm thẻ thành viên", exact=True)
+        if kiosk.count() == 1 and kiosk.is_visible() and kiosk.is_enabled(timeout=_ACTION_TIMEOUT_MS):
+            submit = page.locator(_SUBMIT)
+            if submit.count() != 1 or not submit.is_visible():
+                kiosk.press("Enter", timeout=_ACTION_TIMEOUT_MS)
 
-    Bản nền đang chạy (Naive Baseline):
-      Mở nút "Trạm kiểm thẻ thành viên" (nếu đang hiện) rồi điền 3 ô cơ bản (`#member-id`,
-      `#member-password`, `#booking-ref`) và bấm `#btn-checkin-submit` để qua ngay Phòng 0 trên
-      `public_case_1` từ phút đầu. Nếu thiếu bất kỳ selector nào (ví dụ giao diện v2 trên
-      `public_case_2` / đề ẩn), trả `{"ok": False, "passed": False, "fallback_to_agent": True}`
-      để `harness/runtime/runner.py` chuyển mượt sang vòng lặp Agent.
+        controls = {selector: page.locator(selector) for selector, _ in _FIELDS}
+        controls[_SUBMIT] = page.locator(_SUBMIT)
+        for selector, control in controls.items():
+            matches = control.count()
+            if matches != 1:
+                code = "NOT_FOUND" if matches == 0 else "AMBIGUOUS_TARGET"
+                return _fallback(code, f"{selector}: cần đúng một điều khiển, tìm thấy {matches}.")
+            if not control.is_visible():
+                return _fallback("HIDDEN_TARGET", f"Điều khiển {selector} chưa hiển thị.")
 
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Trên UI tĩnh có đủ 4 selector duy nhất: hoàn tất Phòng 0 trong < 1s với $0 LLM (`ok=True`, `passed=True`).
-      - Trên UI biến đổi (đổi id ngẫu nhiên / đổi thứ tự ô): không crash, không bấm nhầm, trả ngay
-        `fallback_to_agent=True` để Agent đọc nhãn `<label>` thật và dùng `{{VAULT_PASSWORD}}`.
+        if any(not controls[selector].is_editable(timeout=_ACTION_TIMEOUT_MS) for selector, _ in _FIELDS):
+            return _fallback("DISABLED_TARGET", "Có trường đăng nhập chưa thể chỉnh sửa.")
+        if not controls[_SUBMIT].is_enabled(timeout=_ACTION_TIMEOUT_MS):
+            return _fallback("DISABLED_TARGET", "Nút gửi biểu mẫu đăng nhập đang bị vô hiệu hóa.")
 
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Nên mở rộng script Playwright dò nhãn ngữ nghĩa (`get_by_label`) để giải cả UI biến đổi với $0,
-      hay giữ script thật gọn rồi chuyển nhanh `fallback_to_agent=True`? Ghi rõ đánh đổi vào `harness/REPORT.md`.
-    """
-    kiosk_btn = page.get_by_role("button", name="Trạm kiểm thẻ thành viên", exact=True)
-    if kiosk_btn.count() == 1:
-        kiosk_btn.click(timeout=2000)
+        for selector, key in _FIELDS:
+            controls[selector].fill(str(credentials[key]), timeout=_ACTION_TIMEOUT_MS)
+        controls[_SUBMIT].press("Enter", timeout=_ACTION_TIMEOUT_MS)
+    except PlaywrightError:
+        return _fallback("EXEC_ERROR", "Biểu mẫu thay đổi hoặc quá thời gian thao tác.")
 
-    required_selectors = ("#member-id", "#member-password", "#booking-ref", "#btn-checkin-submit")
-
-    # [Bước TODO 1.1]: Kiểm tra tính duy nhất & trạng thái hiển thị của từng selector trước khi thao tác;
-    # có thể bổ sung nhánh dò theo nhãn `<label>` an toàn nếu đội chọn mở rộng script $0.
-    if any(page.locator(sel).count() != 1 for sel in required_selectors):
-        return {
-            "ok": False,
-            "passed": False,
-            "error_code": "NOT_FOUND",
-            "fallback_to_agent": True,
-            "detail": f"Selector cứng không khớp ({required_selectors}) → chuyển sang vòng lặp Agent.",
-        }
-
-    page.fill("#member-id", str(credentials["member_id"]))
-    page.fill("#member-password", str(credentials["password"]))
-    page.fill("#booking-ref", str(credentials["booking_code"]))
-    page.click("#btn-checkin-submit")
     return {
         "ok": True,
         "passed": True,
         "error_code": "OK",
         "fallback_to_agent": True,
-        "detail": "Bản nền đã gửi biểu mẫu Tiền Sảnh bằng script $0.",
+        "detail": "Đã gửi biểu mẫu Tiền Sảnh bằng kịch bản $0.",
     }
