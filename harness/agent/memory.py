@@ -70,8 +70,15 @@ def _collect_durable(snapshot: Snapshot, memory: dict[str, Any], lines: list[str
         evidence = "\n".join(lines[i:i + 2])
         if wallet and re.match(r"^(?:tai khoan|ma tai khoan)\b.*\bnhan (?:tien )?coc\b", label):
             if match := _ACCOUNT.search(evidence):
-                _put_verified(memory, "receiver", match[0].upper(), durability="durable",
-                              channel="dom_text", step=step, exact_text=match[0])
+                account = match[0]
+                # innerText có thể ghép chữ Copy sát số tài khoản. Cây ARIA tách giá trị và nút.
+                if account.endswith("Copy"):
+                    number = account.removesuffix("Copy")
+                    ax_line = rf'^[ \t]*- text:[ \t]*"?{re.escape(number)}"?[ \t]*$'
+                    if re.search(ax_line, snapshot.get("ax_tree", ""), re.MULTILINE):
+                        account = number
+                _put_verified(memory, "receiver", account.upper(), durability="durable",
+                              channel="dom_text", step=step, exact_text=account)
         if wallet and re.match(r"^(?:muc coc|so tien (?:dat )?coc)\b", label):
             if match := _AMOUNT.search(evidence):
                 _, digits = normalize_comparable_value(match[0])
