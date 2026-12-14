@@ -66,14 +66,29 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     has_alert = bool(snapshot.get("alerts")) or any(
         ref.get("role") == "alert" or ref.get("aria_invalid") for ref in refs
     )
-    if has_alert or (ctx.get("consecutive_failures") or 0) >= 2:
-        model, effort, reason = "gemini-3.8-flash", "medium", "Cần xử lý cảnh báo hoặc lỗi lặp"
-    elif context_id in ("khi_ap", "thu_ngan") or ctx.get("weak_requested_upgrade"):
-        model, effort, reason = "gemini-3.5-flash-lite", "medium", "Cần đọc quy chế hoặc kiểm tra nghiệp vụ"
-    elif form_fields:
+    failures = int(ctx.get("consecutive_failures") or 0)
+    # Bậc model theo RỦI RO của bước (không theo tên phòng đơn thuần):
+    #   - mở đồ vật / đọc cận cảnh / đóng hộp thoại -> model rẻ nhất (phần lớn số bước);
+    #   - có biểu mẫu cần chọn/điền ở phòng quy chế hoặc thu ngân -> model cân bằng;
+    #   - cảnh báo sau thao tác -> model cân bằng (kết luận Sổ do verify_outcome tất định lo);
+    #   - chỉ khi thất bại lặp >= 2 mới lên model đắt.
+    if failures >= 2:
+        model, effort, reason = "gemini-3.8-flash", "medium", "Thất bại lặp lại — nâng bậc để gỡ kẹt"
+    elif has_alert and form_fields and context_id != "khi_ap":
+        # Cảnh báo còn treo trong lúc điền lại form: việc còn lại là điền đúng ô trống/invalid (giá trị đã có sẵn).
+        model, effort, reason = "gemini-3.5-flash-lite", "low", "Trang báo lỗi biểu mẫu — điền lại đúng ô còn thiếu"
+    elif has_alert:
+        model, effort, reason = "gemini-3.5-flash-lite", "medium", "Trang báo cảnh báo — đọc kỹ và sửa đúng chỗ"
+    elif form_fields and (context_id == "khi_ap" or ctx.get("weak_requested_upgrade")):
+        model, effort, reason = "gemini-3.5-flash-lite", "medium", "Đối chiếu hồ sơ với quy chế để chọn phương án"
+    elif form_fields and context_id == "thu_ngan":
+        model, effort, reason = "gemini-3.5-flash-lite", "low", "Điền biểu mẫu cọc từ dữ kiện đã xác thực"
+    elif form_fields or failures == 1:
         model, effort, reason = "gemini-3.1-flash-lite", "low", "Cần đọc nhãn và trạng thái biểu mẫu"
     else:
         model, effort, reason = cheapest_chat_model(), "low", "Quan sát nhãn và thao tác đơn giản"
+    if has_otp:
+        model, effort, reason = cheapest_chat_model(), "none", "Ô mã xác thực của chủ thẻ — chỉ bàn giao"
 
     return {
         "model": model,

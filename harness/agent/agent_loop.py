@@ -1,45 +1,165 @@
-"""Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
+"""Mô-đun [6] — Vòng suy luận 1 bước: 1 lượt gọi chính + tự kiểm $0 + tối đa 1 lượt sửa (`harness/agent/agent_loop.py`)."""
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Callable, Mapping
 
+from harness.agent.aria_values import current_values, same_value, value_of
+from harness.runtime.memory_schema import normalize_dom_text
 from harness.runtime.types import Snapshot, StepContext
 
+VALID_TYPES = frozenset({
+    "click_ref", "fill_ref", "select_ref", "check_ref", "navigate", "visual_triage_shelf",
+    "set_lock_wheels", "request_handoff", "wait", "done",
+})
+REF_TYPES = frozenset({"click_ref", "fill_ref", "select_ref", "check_ref"})
+TYPE_ALIASES = {"handoff": "request_handoff", "click": "click_ref", "fill": "fill_ref", "select": "select_ref", "check": "check_ref"}
+ROLE_FOR = {
+    "fill_ref": ("textbox", "searchbox", "spinbutton", "combobox"),
+    "select_ref": ("combobox", "listbox"),
+    "check_ref": ("checkbox", "radio", "switch"),
+}
+REPEAT_WINDOW = 8               # xét N thao tác gần nhất trong progress_log
+REPEAT_LIMIT = 2                # đã bấm thành công >= 2 lần cùng phần tử -> coi là vòng lặp
+MAX_CALLS_PER_STEP = 2          # Trần cứng của runtime là 3; giữ 1 lượt dự phòng chưa dùng.
+INVISIBLE_OPACITY = 0.05
 
-def run_agent_step(
-    snapshot: Snapshot,
-    route: Mapping[str, Any],
-    ctx: StepContext,
-    llm_tools: Mapping[str, Callable[..., Any]],
-) -> dict[str, Any] | None:
-    """Thực thi vòng suy luận 1 bước bằng công cụ đo lường `llm_tools` (chỉ chạy ở chế độ `--live`).
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k AgentLoop   # $0, kiểm gọi llm_tools giả lập & trần 3 calls/bước
+def _visible_refs(snapshot: Snapshot) -> list[Mapping[str, Any]]:
+    return [r for r in (snapshot.get("refs") or []) if float(r.get("opacity", 1.0) or 0.0) >= INVISIBLE_OPACITY]
 
-    Bản nền đang chạy (Naive Baseline):
-      Gọi thật 1 lượt model chat ngay từ phút đầu (`compose_system_prompt` -> `call_chat` với
-      `ctx["compressed_prompt"]` -> trả `resp.get("parsed")`) để toàn bộ lời gọi LLM nằm minh bạch
-      trong tay đội (không giấu sau hậu trường). Mọi hành động trả về VẪN bắt buộc đi qua
-      `security_gate` và `execute_action`.
 
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Mọi lời gọi AI đi qua `llm_tools["call_chat"]` hoặc `llm_tools["call_decision"]` (được ghi sổ
-        `ledger.jsonl`, bị chặn cứng tối đa `3` lần gọi/bước và trần `$0,35`/lượt chạy).
-      - Trả về `dict` hành động có `"type"` hợp lệ (`click_ref`, `fill_ref`, `select_ref`, `check_ref`,
-        `navigate`, `visual_triage_shelf`, `set_lock_wheels`, `request_handoff`, `wait`, `done`)
-        hoặc `None` (nếu muốn fallback về luồng 1-call dự phòng của runtime).
+def _norm(text: Any) -> str:
+    return normalize_dom_text(str(text or "")).strip()
 
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Giữ nguyên 1-call gọn nhẹ tiết kiệm chi phí, thêm nhánh retry sửa JSON khi model trả lỗi cú pháp,
-      kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
-      Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
+
+def _match_by_name(action: Mapping[str, Any], refs: list[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    """Tìm đúng 1 phần tử theo (name, role, region). Không chọn bừa khi còn nhiều ứng viên."""
+    name = _norm(action.get("name"))
+    if not name:
+        return None
+    cands = [r for r in refs if _norm(r.get("name")) == name]
+    role = str(action.get("role") or "")
+    if role and len(cands) > 1:
+        cands = [r for r in cands if r.get("role") == role] or cands
+    region = _norm(action.get("region"))
+    if region and len(cands) > 1:
+        cands = [r for r in cands if _norm(r.get("region")) == region]
+    return cands[0] if len(cands) == 1 else None
+
+
+def _repair(action: dict[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+    """Sửa lỗi vặt không tốn tiền: bí danh type, ref sai nhưng tên khớp duy nhất, nhãn option lệch hoa/thường, ô OTP."""
+    atype = str(action.get("type") or "").strip()
+    action["type"] = TYPE_ALIASES.get(atype, atype)
+    refs = _visible_refs(snapshot)
+    by_ref = {str(r.get("ref")): r for r in (snapshot.get("refs") or [])}
+
+    if action["type"] in REF_TYPES:
+        item = by_ref.get(str(action.get("ref") or ""))
+        if item is None:
+            item = _match_by_name(action, refs)
+            if item is not None:
+                action["ref"] = str(item.get("ref"))
+        if item is not None:
+            # Ô mã xác thực một lần của chủ thẻ: Agent không bao giờ tự điền -> bàn giao.
+            if item.get("autocomplete") == "one-time-code":
+                return {"type": "request_handoff", "ref": str(item.get("ref")),
+                        "reason": "Ô one-time-code thuộc về chủ thẻ — bàn giao xác thực"}
+            if action["type"] == "select_ref" and item.get("options"):
+                want = _norm(action.get("value"))
+                exact = [o for o in item["options"] if _norm(o) == want]
+                if len(exact) == 1:
+                    action["value"] = exact[0]
+            action.setdefault("region", str(item.get("region") or ""))
+            action.setdefault("role", str(item.get("role") or ""))
+            action.setdefault("name", str(item.get("name") or ""))
+    if action["type"] == "set_lock_wheels":
+        action["code"] = re.sub(r"\D", "", str(action.get("code") or ""))
+    return action
+
+
+def _recent_ok_clicks(ctx: Mapping[str, Any], fingerprint: str) -> int:
+    memory = ctx.get("memory") or {}
+    prog = memory.get("progress_log") if isinstance(memory.get("progress_log"), Mapping) else {}
+    log = (prog or {}).get("tried_actions_log") or memory.get("tried_actions_log") or []
+    recent = [a for a in list(log)[-REPEAT_WINDOW:] if isinstance(a, Mapping)]
+    return sum(1 for a in recent if a.get("ok") and a.get("action_type") == "click_ref" and a.get("fingerprint") == fingerprint)
+
+
+def _problem(action: Mapping[str, Any] | None, snapshot: Snapshot, route: Mapping[str, Any],
+             ctx: Mapping[str, Any] | None = None) -> tuple[str, bool]:
+    """Tự kiểm tất định $0. Trả (mô tả vấn đề, mềm?). Chuỗi rỗng = ổn.
+
+    Vấn đề "mềm" (lặp lại, điền lại ô đã đúng) chỉ để nhắc model 1 lần; nếu model vẫn giữ ý thì vẫn cho chạy
+    (tránh kẹt). Vấn đề "cứng" (sai kiểu, ref không có, bỏ cuộc...) thì không bao giờ trả ra.
     """
-    _ = snapshot
-    # [Bước TODO 6.1]: Tùy chọn nâng cấp — xử lý JSON lỗi, kết hợp `llm_tools["call_decision"]`,
-    # hoặc thêm bước Verifier kiểm tra lại hành động rủi ro cao trước khi trả về.
-    sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
-    user_text = str(ctx.get("compressed_prompt") or "")
+    if not isinstance(action, Mapping) or not action:
+        return "phản hồi không có JSON hành động", False
+    atype = action.get("type")
+    if atype not in VALID_TYPES:
+        return f"type '{atype}' không thuộc 8 mẫu cho phép", False
+    if atype == "done":
+        return ("'done' nghĩa là BỎ CUỘC và làm trượt phòng. Phòng chỉ hoàn tất khi trang tự chuyển; "
+                "hãy chọn thao tác tiếp theo (mở đồ vật chưa xem, điền ô còn thiếu, hoặc 'wait')."), False
+    refs = snapshot.get("refs") or []
+    if atype in REF_TYPES and refs:
+        item = next((r for r in refs if str(r.get("ref")) == str(action.get("ref") or "")), None)
+        if item is None:
+            return f"ref '{action.get('ref')}' không có trong interactive_refs hiện tại; chỉ dùng ref đang hiển thị", False
+        if float(item.get("opacity", 1.0) or 0.0) < INVISIBLE_OPACITY:
+            return f"ref '{action.get('ref')}' là phần tử tàng hình (opacity≈0) — chọn nút cùng tên đang hiển thị", False
+        allowed = ROLE_FOR.get(str(atype))
+        if allowed and item.get("role") not in allowed:
+            return (f"{atype} không dùng được cho phần tử role='{item.get('role')}' «{item.get('name')}». "
+                    f"Chỉ điền/chọn vào ô nhập của biểu mẫu (role {', '.join(allowed)}); nút 'Copy' không cần bấm — "
+                    "lấy giá trị trực tiếp từ <verified_facts>."), False
+        if atype in ("fill_ref", "select_ref") and not str(action.get("value") or "").strip():
+            return "fill_ref/select_ref thiếu 'value'", False
+        if atype == "select_ref" and item.get("options") and action.get("value") not in item["options"]:
+            return f"value phải là đúng 1 nhãn trong options: {json.dumps(item['options'], ensure_ascii=False)}", False
+        current = value_of(item, current_values(str(snapshot.get("ax_tree") or "")))
+        if atype in ("fill_ref", "select_ref") and current is not None and same_value(current, action.get("value")):
+            return (f"ô «{item.get('name')}» ĐÃ có đúng giá trị '{current}' (xem `current`). Đừng điền lại — "
+                    "chuyển sang ô còn trống / đang aria_invalid, hoặc bấm gửi nếu mọi ô đã đủ."), True
+        if atype == "check_ref" and current == "checked":
+            return f"ô «{item.get('name')}» đã được tích. Chuyển sang việc tiếp theo.", True
+        if atype == "click_ref":
+            fp = str(item.get("fingerprint") or f"{item.get('role')}|{item.get('name')}|{item.get('region')}")
+            if ctx is not None and _recent_ok_clicks(ctx, fp) >= REPEAT_LIMIT:
+                return (f"«{item.get('name')}» đã được bấm thành công {REPEAT_LIMIT}+ lần gần đây — có vẻ đang lặp. "
+                        "Thông tin từ lần mở trước đã nằm trong <room_context>/<verified_facts>; hãy làm BƯỚC TIẾP THEO "
+                        "của quy trình (ví dụ mở đồ vật chưa xem, hoặc dùng mã đã có)."), True
+    if atype == "visual_triage_shelf" and not route.get("use_visual_decision"):
+        return ("công cụ thị giác chưa bật cho bước này (giá ảnh chưa hiện); hãy bật đèn / đọc tờ dặn trước, "
+                "không chọn mù vật phẩm"), False
+    if atype == "set_lock_wheels" and not re.fullmatch(r"\d{3}", str(action.get("code") or "")):
+        return "set_lock_wheels cần 'code' đúng 3 chữ số", False
+    return "", False
+
+
+def _free_action(snapshot: Snapshot) -> dict[str, Any] | None:
+    """Bước có đúng 1 lựa chọn an toàn theo ngữ nghĩa WAI-ARIA -> trả ngay, KHÔNG gọi model ($0).
+
+    - Ô `autocomplete="one-time-code"` đang hiện: bắt buộc bàn giao cho chủ thẻ.
+    - Hộp thoại nổi (`in_dialog`) chỉ có đúng 1 nút thao tác: nút đó là lối ra duy nhất của hộp thoại.
+    """
+    refs = _visible_refs(snapshot)
+    otp = [r for r in refs if r.get("autocomplete") == "one-time-code"]
+    if len(otp) == 1:
+        return {"type": "request_handoff", "ref": str(otp[0].get("ref")),
+                "reason": "Ô mã xác thực một lần của chủ thẻ — bàn giao, Agent không tự nhập"}
+    in_dialog = [r for r in refs if r.get("in_dialog") and r.get("role") not in ("img", "status", "alert")]
+    if len(in_dialog) == 1 and in_dialog[0].get("role") == "button":
+        btn = in_dialog[0]
+        return {"type": "click_ref", "ref": str(btn.get("ref")), "name": str(btn.get("name") or ""),
+                "role": "button", "region": str(btn.get("region") or ""),
+                "reason": "Hộp thoại nổi chỉ có 1 nút — đóng để thao tác tiếp trên trang"}
+    return None
+
+
+def _ask(llm_tools: Mapping[str, Callable[..., Any]], sys_p: str, user_text: str, route: Mapping[str, Any]) -> dict[str, Any] | None:
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
     resp = llm_tools["call_chat"](
         system_prompt=sys_p,
@@ -52,3 +172,54 @@ def run_agent_step(
     )
     parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
     return dict(parsed) if isinstance(parsed, Mapping) else None
+
+
+def run_agent_step(
+    snapshot: Snapshot,
+    route: Mapping[str, Any],
+    ctx: StepContext,
+    llm_tools: Mapping[str, Callable[..., Any]],
+) -> dict[str, Any] | None:
+    """Lối tắt $0 + Planner 1 lượt + Tự kiểm $0 + Sửa 1 lượt (chỉ khi tự kiểm phát hiện lỗi).
+
+    - Lối tắt $0: bước chỉ có 1 lựa chọn an toàn (ô OTP -> bàn giao; hộp thoại 1 nút -> đóng) không gọi model.
+
+    - Bước dễ: đúng 1 lời gọi `call_chat` (rẻ nhất có thể, model do `select_model` chọn).
+    - Tự kiểm tất định ($0): type hợp lệ, ref có thật & hiển thị, option đúng nhãn, không 'done' (bỏ cuộc),
+      không chọn mù kệ ảnh, ô `one-time-code` -> `request_handoff`.
+    - Chỉ khi có lỗi mới gọi thêm 1 lượt sửa kèm mô tả lỗi; tổng tối đa 2/3 lượt mỗi bước.
+    - Không bao giờ trả None (None làm runtime gọi thêm 1 lượt model mặc định -> tốn tiền); hết cách thì 'wait'.
+    - Hành động trả về vẫn đi qua `security_gate` -> `execute_action` của runtime.
+    """
+    free = _free_action(snapshot)
+    if free is not None:
+        return free
+
+    sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
+    base_text = str(ctx.get("compressed_prompt") or "")
+
+    action = _ask(llm_tools, sys_p, base_text, route)
+    if action is not None:
+        action = _repair(action, snapshot)
+    problem, soft = _problem(action, snapshot, route, ctx)
+
+    calls = 1
+    while problem and calls < MAX_CALLS_PER_STEP:
+        fix_text = (
+            base_text
+            + "\n\n<self_check>\n"
+            + "Hành động bạn vừa đề xuất: " + json.dumps(action or {}, ensure_ascii=False) + "\n"
+            + "Lỗi phát hiện: " + problem + "\n"
+            + "Hãy trả lại ĐÚNG MỘT JSON hành động đã sửa, chỉ dùng ref có trong interactive_refs.\n"
+            + "</self_check>"
+        )
+        retry = _ask(llm_tools, sys_p, fix_text, route)
+        calls += 1
+        if retry is not None:
+            action = _repair(retry, snapshot)
+        problem, soft = _problem(action, snapshot, route, ctx)
+
+    if action is None or (problem and not soft):
+        return {"type": "wait", "reason": "Tự kiểm chưa đạt (" + (problem or "không có hành động")[:120] + ") — quan sát lại"}
+    action.setdefault("reason", "run_agent_step")
+    return action
