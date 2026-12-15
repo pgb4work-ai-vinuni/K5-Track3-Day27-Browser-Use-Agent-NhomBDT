@@ -77,6 +77,14 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             for name in generic_labels
         )
 
+    # Kệ ảnh theo đúng tiêu chí của runtime (>= 3 ảnh có alt kết thúc bằng "vị trí k"): LUÔN bật thị giác,
+    # không phụ thuộc tên phòng hay chữ mô tả. Runtime coi việc chọn sách khi thị giác đang tắt là "chọn mù".
+    shelf_imgs = [ref for ref in images if re.search(r"vị trí \d+$", normalize_dom_text(ref.get("name")))]
+    if len(shelf_imgs) >= 3:
+        use_visual = True
+        if context_id in (None, "thu_ngan", "khi_ap", "tien_sanh") and not has_otp:
+            context_id = "muc_luc"
+
     form_fields = [ref for ref in refs if ref.get("role") in ("textbox", "combobox", "checkbox")]
     has_alert = bool(snapshot.get("alerts")) or any(
         ref.get("role") == "alert" or ref.get("aria_invalid") for ref in refs

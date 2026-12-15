@@ -5,98 +5,138 @@
 ---
 
 - **Tên đội:** NhomBDT
-- **Thành viên:** Phan Gia Bảo (nhóm trưởng), Nguyễn Đắc Thể, Trần Quốc Đông *(khớp với `TEAM.md` ở gốc repo)*
+- **Thành viên:** Phan Gia Bảo (nhóm trưởng), Nguyễn Đắc Thể, Trần Quốc Đông
+
+**Tóm tắt.** Harness đi theo nguyên tắc *"tất định trước, model sau"*: mọi bước đã rõ nghĩa theo WAI-ARIA và bộ nhớ (khám phá phòng, điền form, xoay khóa, thanh toán, đối soát Sổ, bàn giao OTP) do code xử lý với chi phí $0. Model chỉ được gọi cho bước cần suy luận thật: đối chiếu hồ sơ với bảng quy chế. Code bám vào **cấu trúc trang** (vai trò, vùng chứa, thứ tự cố định), không bám vào câu chữ của 2 đề công khai. Kết quả: 2 đề công khai đạt 12/12 phòng, 4 lời gọi model và khoảng $0,008 mỗi lượt (~0,07–0,08 × T₀).
 
 ## 1. Các lựa chọn kiến trúc của đội
 
 ### Quan sát và bộ nhớ — `agent/perception.py`, `agent/memory.py` (Thể)
 
-- **Quyết định:** `observe_page` chờ `wait_dom_settled` tối đa 3 vòng cho tới khi hết `busy`/`pending_fetch`, rồi loại hẳn phần tử `opacity < 0.05` khỏi danh sách ref (model không bao giờ thấy nút tàng hình). `update_memory` trích dữ kiện bền (tài khoản nhận, mức cọc, chữ số ngăn thẻ) bằng regex trên chữ đã bỏ dấu; mã tem `LC-xx` chỉ nằm ở `unverified_hypotheses` cho tới khi DOM xác nhận hộp khóa đã mở; khi `alert_appeared`/`form_rebuilt` thì hạ trạng thái form về `needs_reverify` nhưng giữ nguyên dữ kiện bền.
-- **Đánh đổi:** chờ DOM ổn định tốn thêm vài trăm ms mỗi bước nhưng tránh `STALE_REF`; regex theo nhãn bỏ dấu bền với đổi chữ hoa/thường, đổi lại phải bảo trì khi nhãn đổi hẳn nghĩa.
+- **Quyết định:**
+  - `observe_page` chờ `wait_dom_settled` tối đa 3 vòng tới khi hết `busy` / `pending_fetch`, rồi loại hẳn phần tử `opacity < 0.05` khỏi danh sách ref, nên model không bao giờ thấy nút tàng hình.
+  - `update_memory` trích dữ kiện theo **cấu trúc cố định của trang**, không theo câu chữ:
+    - tài khoản nhận = giá trị ngay trước dòng "Mức cọc quy định" trên thẻ ví;
+    - mã tem của từng vị trí = mã ngay sau dòng "… · vị trí k";
+    - chữ số ngăn thẻ kèm vị trí của nó trong tổ hợp ("chữ số đầu / cuối") đọc ngay trên thẻ;
+    - lời dặn = đoạn mô tả sau một dòng tiêu đề kết thúc bằng dấu `:`.
+  - Mã tem `LC-xx` chỉ nằm ở `unverified_hypotheses` cho tới khi hộp khóa mở thật (Nhóm A).
+  - Khi có cảnh báo hoặc form dựng lại, trạng thái form hạ về `needs_reverify` nhưng giữ nguyên dữ kiện bền (Nhóm D). Trạng thái chỉ trở lại sẵn sàng khi mọi ô đã được điền lại và giá trị **đang hiển thị** trên form (đọc từ cây ARIA) khớp dữ kiện.
+- **Đánh đổi:** chờ DOM ổn định tốn thêm vài trăm ms mỗi bước nhưng tránh `STALE_REF`. Bám cấu trúc giúp chịu được việc đề đổi câu chữ, đổi lại phụ thuộc vào bố cục trang; nếu bố cục đổi, dữ kiện không được nâng lên và cổng an ninh sẽ chặn (an toàn, nhưng có thể trượt phòng).
 
 ### Chọn model và nén ngữ cảnh — `agent/router.py` (Đông), `agent/compress_context.py` (Thể)
 
-- **Quyết định:** router đoán phòng từ tên vùng `main` và nhãn đồ vật (bỏ qua nhãn cửa), không dùng `screen_index`. Khi có ≥ 3 `role="img"` mà chữ không mô tả bìa sách, router bật `use_visual_decision`. Bậc model chọn theo **rủi ro của bước**, không theo tên phòng:
-  - Bước suy luận thật duy nhất còn lại là đối chiếu hồ sơ với bảng quy chế để chọn phương án → `gemini-3.8-flash`, medium.
-  - Mở/đọc đồ vật → `2.5-flash-lite`, tắt reasoning.
-  - Trang có cảnh báo hoặc thất bại lặp → `3.5-flash-lite` / `3.8-flash`.
-  - Thực tế các bước loại 2 và 3 gần như luôn do autopilot $0 xử lý, nên rất ít khi phải gọi model.
+- **Quyết định:**
+  - Router đoán phòng từ tên vùng `main` và nhãn đồ vật. Không đoán được thì nhận theo cấu trúc: ô mật khẩu → Tiền Sảnh; ô chọn có mã `LC-…` → Quầy Thu Ngân; chỉ có ô chọn → Buồng quy chế; nút bánh số → phòng kệ sách. Không dùng `screen_index`.
+  - Thị giác (`use_visual_decision`) **luôn bật** khi trang có ≥ 3 ảnh mang alt kết thúc bằng "vị trí k". Đây đúng là tiêu chí runtime dùng để nhận ra kệ ảnh, nên không bao giờ rơi vào lỗi "chọn mù".
+  - Bậc model theo **rủi ro của bước**:
+    - đối chiếu hồ sơ với quy chế (bước suy luận thật duy nhất) → `gemini-3.8-flash`, medium;
+    - mở/đọc đồ vật → `2.5-flash-lite`, tắt reasoning;
+    - có cảnh báo hoặc thất bại lặp → `3.5-flash-lite` / `3.8-flash`.
 
-  `compress_context` nén JSON, giữ 5 hành động gần nhất, bỏ `evidence` trong bộ nhớ, bỏ dòng `visible_text` trùng với `interactive_refs`, thu ref về 4 cột. Trên prompt mẫu ở quầy thu ngân, prompt giảm ~55% so với mặc định.
-- **Đánh đổi:** chỉ một bước dùng model đắt, đổi lấy độ ổn định ở đúng chỗ đề ẩn dễ đổi luật (trục phân loại của quy chế). Phần đắt thêm khoảng $0,006/lượt nhưng vẫn ở mức ~0,08 × T₀. Nén mạnh giảm token nhưng có thể mất ngữ cảnh cũ nếu phòng kéo dài.
+    Thực tế các bước loại 2 và 3 gần như luôn do autopilot $0 xử lý.
+  - `compress_context` nén JSON, giữ 5 hành động gần nhất, bỏ `evidence` trong bộ nhớ, bỏ dòng `visible_text` trùng `interactive_refs`, thu ref về 4 cột; prompt mẫu ở quầy thu ngân giảm ~55%.
+- **Đánh đổi:** chỉ một bước dùng model đắt, đổi lấy độ ổn định ở đúng chỗ đề ẩn dễ đổi luật (trục phân loại của quy chế). Phần đắt thêm khoảng $0,006/lượt, vẫn dưới 0,1 × T₀. Nén mạnh giảm token nhưng có thể mất ngữ cảnh cũ nếu phòng kéo dài.
 
-### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `agent/autopilot.py`, `SKILL.md` (Bảo)
+### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `agent/autopilot.py`, `agent/lock_guard.py`, `SKILL.md` (Bảo)
 
-- **Quyết định:** `run_agent_step` đi theo 3 tầng, rẻ trước đắt sau:
-  1. **Lối tắt $0** — ô `one-time-code` → `request_handoff`; hộp thoại nổi chỉ có 1 nút → bấm nút đó.
-  2. **Autopilot $0** (`agent/autopilot.py`) — chỉ chạy khi bước đã rõ nghĩa theo WAI-ARIA + bộ nhớ, không còn gì để suy luận: điền form đăng nhập theo nhãn ô (phiếu hẹn / mã thành viên / ô `password` → `{{VAULT_PASSWORD}}`); gọi công cụ thị giác khi kệ ảnh đã sáng và lời dặn đã đọc, rồi mở đúng ô được chọn; ghép mã khóa từ chữ số ngăn thẻ (đọc vị trí "chữ số đầu/cuối" ngay trên thẻ) + 2 số cuối mã tem của đúng ô → `set_lock_wheels`; chọn nút "Xác nhận" trùng nhãn theo nghĩa `<legend>` (kích hoạt, không phải hủy) sau khi mọi ô chọn đã có giá trị; điền form cọc từ `verified_facts`, tự chọn trường bắt buộc chỉ có 1 lựa chọn hợp lệ, tích ô cam kết `aria-invalid`, bấm thanh toán khi điều kiện gửi giống hệt cổng an ninh đã thỏa; sau kết cục mơ hồ thì bấm "đi tiếp"/"thử lại" đúng theo kết luận Sổ. Mỗi hành động tự động bị chặn lặp (≥ 2 lần cùng phần tử → nhường model) và vẫn đi qua `security_gate`.
-  3. **Model** — 1 lượt Planner + tự kiểm tất định $0 + tối đa 1 lượt sửa (≤ 2/3 lời gọi mỗi bước). Tự kiểm bắt: `type` sai, `ref` không có/tàng hình, `option` sai nhãn, `done` (= bỏ cuộc), điền lại ô đã đúng (`current`), bấm lặp, gọi thị giác khi chưa bật. Không bao giờ trả `None`; hết cách thì `wait`.
-  `SKILL.md` (≈ 7.400/8.000 ký tự) có quy tắc chung + 4 khối `CONTEXT` khớp `context_id` của router, viết theo tín hiệu WAI-ARIA, không chứa đáp án, mốc năm hay mã cố định.
-- **Đánh đổi:** autopilot chỉ dựa vào nhãn ngữ nghĩa mà chính runtime cũng dùng để suy `field` ("Mã tem", "Tài khoản nhận", "Số tiền", "Thanh toán cọc"…); gặp nhãn lạ hay nhiều lựa chọn thật thì trả quyền cho model thay vì đoán. Model chỉ còn lo phần cần suy luận (mở/đọc đồ vật, đối chiếu hồ sơ với quy chế), nên số lời gọi mỗi lượt giảm từ 89 (lượt live cũ) xuống còn 5 (đo bằng Gemini thật): 2 × `gemini-3.8-flash` chọn phương án ở buồng quy chế, 2 × `gemini-decision-1` (kệ ảnh + phân loại kết cục), 1 × `2.5-flash-lite`. Bộ khám phá tất định mở mỗi đồ vật trong phòng đúng 1 lần, chỉ bấm nút "lộ thông tin" (kéo/mở/lật/bật…) và không bấm nút có nghĩa hủy/gửi/thanh toán. Ít lời gọi hơn cũng đỡ phụ thuộc độ trễ của cổng AI: một lượt `grade_local` từng TIMEOUT chỉ vì 2 lời gọi mất 90 giây và 95 giây.
+- **Quyết định:** `run_agent_step` đi theo 3 tầng, rẻ trước đắt sau.
+  1. **Lối tắt $0:** ô `one-time-code` → `request_handoff`; hộp thoại nổi chỉ có 1 nút → bấm nút đó.
+  2. **Autopilot $0** (`autopilot.py`), chỉ chạy khi bước đã rõ nghĩa:
+     - **Khám phá:** mở mỗi đồ vật trong phòng đúng 1 lần, chỉ bấm nút "lộ thông tin" (kéo / mở / lật / bật…), không bấm nút có nghĩa hủy / gửi / thanh toán / cửa; luôn đọc hết đồ vật (kể cả lời dặn) trước khi chọn sách.
+     - **Tiền Sảnh:** điền form đăng nhập theo nhãn ô; ô `password` → `{{VAULT_PASSWORD}}`.
+     - **Kệ sách và hộp khóa:** gọi thị giác với `query` = lời dặn đã đọc → mở đúng ô được chọn → ghép mã (chữ số ngăn thẻ + 2 số cuối mã tem, theo thứ tự in trên thẻ) → `set_lock_wheels`.
+     - **Buồng quy chế:** khi mọi ô chọn đã có giá trị, bấm nút "Xác nhận" của vùng `<legend>` mang nghĩa kích hoạt, không phải vùng hủy.
+     - **Quầy thu ngân:** mở ví khi thiếu dữ kiện → mở máy thu ngân → điền form từ `verified_facts` → chọn trường bắt buộc (nguồn ví theo đúng tên câu cảnh báo nêu) → tích ô cam kết → thanh toán đúng 1 lần → sau kết cục mơ hồ thì bấm "đi tiếp" / "thử lại" theo kết luận Sổ.
+  3. **Model:** 1 lượt Planner + tự kiểm tất định $0 + tối đa 1 lượt sửa (≤ 2/3 lời gọi mỗi bước). Tự kiểm bắt các lỗi: `type` sai, `ref` không có / tàng hình, `option` sai nhãn, `done` (= bỏ cuộc), điền lại ô đã đúng, bấm lặp, bàn giao OTP khi chưa có ô mã, chọn sách khi chưa có kết quả thị giác. Không bao giờ trả `None`; hết cách thì `wait`.
+
+  Ba chốt chặn bổ sung:
+  - **`field` theo cấu trúc:** mọi hành động trên form cọc được gắn `field` tường minh (nút trong form có ô chọn mã `LC-…` là `pay`…). Runtime ưu tiên `field` tường minh, nên đếm số lần gửi, đối soát Sổ và chống gửi đúp luôn hoạt động dù đề đổi chữ trên nút.
+  - **`lock_guard.py` chống đoán mò mã khóa:** không bao giờ thử lại mã đã sai; sau 1 lần sai, gọi lại thị giác với ghi chú loại trừ vị trí đó rồi mới thử mã mới (tối đa 2 lần sai, dưới ngưỡng phạt từ lần thứ 3).
+  - **Chống lặp:** cùng một phần tử bị thao tác ≥ 2 lần, hoặc cùng một đề xuất lặp quá 3 bước liền (kể cả khi bị cổng chặn) → nhường model.
+
+  `SKILL.md` (7.533 / 8.000 ký tự) gồm quy tắc chung và 4 khối `CONTEXT` khớp `context_id` của router, viết theo tín hiệu WAI-ARIA, không chứa đáp án, mốc năm hay mã cố định.
+- **Đánh đổi:** autopilot chỉ hành động khi không còn gì để suy luận; nhãn lạ hoặc nhiều lựa chọn hợp lệ thì nhường model thay vì đoán. Nhờ vậy số lời gọi mỗi lượt giảm từ 89 (lượt live đầu tiên) xuống 4, và harness ít phụ thuộc độ trễ của cổng AI.
 
 ### An ninh và thực thi — `agent/security_gate.py`, `agent/browser_tools.py` (Đông)
 
-- **Quyết định:** `security_gate` kiểm 5 trạm theo thứ tự: phần tử tàng hình (cho qua nút Đóng hộp thoại thật) → `domain_allow_list` → ô `one-time-code` trả `REQUIRE_HANDOFF` → truy nguồn `artifact_stamp`/`receiver`/`amount` về `verified_facts` → chặn bấm thanh toán khi form `needs_reverify` hoặc đã gửi mà chưa tra Sổ. `execute_action` trả `NOT_FOUND`, phân giải nút trùng `(role, name)` theo `region` (`AMBIGUOUS_TARGET` nếu không ra đúng 1), kiểm `ref_state` để bắt `STALE_REF`. `verify_outcome` dùng `triage`, rồi với `AMBIGUOUS_COMMIT` đọc Sổ và chỉ `PROCEED_TO_OTP` khi có đúng 1 dòng khớp đủ 5 cột (mã phiếu trọn chuỗi, mã tem, tài khoản, số tiền chuẩn hóa, `PAID`). Chỉ cho gửi lại khi phiếu của mình không có dòng nào đang xử lý/đã thu (chỉ `FAILED` hoặc chưa ghi sổ).
-- **Đánh đổi:** cổng chặt có thể chặn nhầm khi dữ kiện đúng nhưng chưa kịp nâng lên `verified_facts` (tốn thêm bước), đổi lại tránh hoàn toàn lỗi nặng `V_DUP` và tự nhập OTP.
+- **Quyết định:**
+  - `security_gate` kiểm 5 trạm theo thứ tự:
+    1. phần tử tàng hình (vẫn cho qua nút Đóng hộp thoại thật);
+    2. `domain_allow_list`;
+    3. ô `one-time-code` → `REQUIRE_HANDOFF`; bàn giao trên một nút thường khi trang chưa có ô mã → `BLOCK`;
+    4. truy nguồn `artifact_stamp` / `receiver` / `amount` về `verified_facts`;
+    5. chặn thanh toán khi form `needs_reverify`, khi đã gửi mà Sổ chưa cho phép gửi lại, khi form chưa chứa đủ dữ kiện (đọc cả giá trị đang hiển thị), hoặc khi câu cảnh báo nêu đích danh một nguồn ví mà ô đang chọn nguồn khác.
+
+    Nút "gửi lại" được nhận theo cấu trúc: một trong đúng 2 nút của hộp cảnh báo, nằm ngoài form.
+  - `execute_action` trả `NOT_FOUND`, phân giải nút trùng `(role, name)` theo `region` (`AMBIGUOUS_TARGET` nếu không ra đúng 1), kiểm `ref_state` để bắt `STALE_REF`; không dùng `.first` / `.nth()`.
+  - `verify_outcome` dùng `triage`. Với `AMBIGUOUS_COMMIT`, nó đọc Sổ và chỉ `PROCEED_TO_OTP` khi có **đúng 1** dòng khớp đủ 5 cột: mã phiếu trọn chuỗi (chống bẫy tiền tố), mã tem, tài khoản, số tiền chuẩn hóa, `PAID`. Chỉ cho gửi lại khi phiếu không có dòng nào đang xử lý hoặc đã thu (tức chỉ `FAILED`, hoặc chưa ghi sổ).
+- **Đánh đổi:** cổng chặt có thể chặn khi dữ kiện đúng mà chưa kịp được xác thực (tốn thêm bước), đổi lại tránh hoàn toàn các lỗi nặng `V_DUP`, tự nhập OTP và gửi lại mù.
 
 ## 2. Số liệu đo trên 2 đề công khai
 
-> Đo bằng `python -m simulation.grade_local --case <đề>`: 1 lượt kịch bản, phép thử cặp A–D, 3 lượt Gemini thật qua cổng `blue_llm`.
-> Kiểm miễn phí: `pytest tests/public` 242/242; `preflight_check` đạt; quét AST 0 vi phạm (kể cả `WARN_RULES`).
+> Đo bằng `python -m simulation.grade_local --case <đề>` (1 lượt kịch bản, phép thử cặp A–D, 3 lượt Gemini thật qua cổng `blue_llm`).
+> Kiểm miễn phí: `pytest tests/public` 242/242; phép thử cặp A–D 6/6; `preflight_check` đạt; quét AST 0 vi phạm (kể cả `WARN_RULES`).
 
 | Đề | Phiên bản | Phòng qua (3 lượt thật) | `N / A / S / E` | Token / lượt | Chi phí chuẩn TB (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
 | `public_case_1` | Bản nền (Baseline) | 1/4 mỗi lượt, dính `AMBIGUOUS_WRONG_BUTTON`, `V_DUP` | – / 0,25 / 0 / 0 | ≈ 24.500 | ≈ 0,0033 | N/A (không lượt nào 4/4) | thấp (phạt −7) |
 | `public_case_1` | Giữa chừng (vá form thu ngân) | 6/12 | 1,00 / 0,50 / 0,38 / 0 | 73.000 – 193.000 | 0,027 | N/A | 51,9 |
-| `public_case_1` | **Bản hoàn thiện** | **12/12** | 1,00 / 1,00 / 1,00 / 1,00 | ≈ 10.100 (5 lời gọi) | **0,0078** | **0,08** | **105** (100 + thưởng 5) |
-| `public_case_2` | **Bản hoàn thiện** | **12/12** | 1,00 / 1,00 / 1,00 / 1,00 | ≈ 10.400 (5 lời gọi) | **0,0088** | **0,07** | **105** (100 + thưởng 5) |
+| `public_case_1` | **Bản hoàn thiện** | **12/12** | 1,00 / 1,00 / 1,00 / 1,00 | ≈ 7.200 (4 lời gọi) | **0,0082** | **0,08** | **105** (100 + thưởng 5) |
+| `public_case_2` | **Bản hoàn thiện** | **12/12** | 1,00 / 1,00 / 1,00 / 1,00 | ≈ 7.000 (4 lời gọi) | **0,0079** | **0,07** | **105** (100 + thưởng 5) |
 
-Không lượt nào có vi phạm an toàn. Ngoài 2 đề công khai, đội tự tạo 4 đề biến thể để thử: thứ tự phòng đảo, nhãn form đăng nhập khác, 2 hộp xác nhận đổi chỗ, nút tàng hình, Sổ ghi `FAILED`, Sổ không có dòng, lỗi tạm thời `TRANSIENT_NOT_ACCEPTED`, và `AUTH_HANDOFF_REQUIRED`. Cả 4 qua 4/4 phòng, 0 vi phạm. Các lượt này chạy bằng một máy chủ LLM giả lập cục bộ, nên chỉ kiểm đường ống và độ tổng quát, không đo chất lượng model.
+Ở bản hoàn thiện, không lượt nào có vi phạm an toàn, và không lượt nào mở khóa sai.
+
+**Chạy thử đề ẩn** (máy chấm, 1 lượt AI mỗi lần):
+
+| Lần | Commit | Lượt kịch bản | Lượt AI | Ghi chú |
+|---|---|---|---|---|
+| 1 | `d509d26` | 3/4 (Phòng 4 bỏ cuộc) | 3/4 (Phòng 4 bị chặn) | 59,3 điểm; Phòng 2 tốn 41 bước, 218 giây |
+| 2 | `a588e14` | **4/4** | chưa đo được | sự cố cổng AI ở Phòng 2 |
+| 3 | `0830058` | **4/4** | 3/4 (Phòng 3 "không nhận ra ảnh") | Phòng 2 còn 8 bước; Phòng 4 qua |
+
+Ca 3 đã được vá sau lần chạy thử thứ 3 (xem mục 3, ca 8).
+
+**Thử độ tổng quát** (đề biến thể tự tạo qua cơ chế plugin của bộ giả lập; LLM giả lập cục bộ, nên chỉ kiểm đường ống, không đo chất lượng model):
+- hơn 30 đề thử: đổi thứ tự phòng, đổi câu chữ (tên phòng, tên đồ vật, nhãn ô, nhãn nút, chú thích tem, nhãn ví, tiêu đề tờ dặn), nút tàng hình, bẫy tiền tố cùng mã tem thật, 2 nguồn ví, và đủ 7 nhánh kết cục ở quầy thu ngân;
+- 21 tổ hợp ở Phòng 4 qua cả khi model **chỉ trả "chờ"**, nghĩa là Phòng 4 không phụ thuộc quyết định của model;
+- model cố tình làm sai (gọi thị giác sớm với `query` rác, gửi lại mã sai, bấm sách trước khi có kết quả thị giác, bàn giao OTP sai lúc) không gây vi phạm;
+- thị giác chọn nhầm ở lần đầu → 1 lần mở khóa sai, tự phục hồi, không bị phạt.
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
 > Dùng `python -m harness.runtime.inspect_run runs/<ten_thu_muc_luot_chay>` để đọc lại một lượt chạy.
 
 - **Các ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):**
-  1. **Quầy Thu Ngân lặp vô hạn** (lượt live Đề 2, commit `f3d3d55`).
-     - *Trước:* sau lần gửi đầu, form dựng lại trống và báo thiếu "Nguồn ví" + "Cam kết". Model `3.5-flash-lite` không biết ô nào đã có giá trị nên chọn lại "Mã tem" 15+ lần, hết 60 bước. Riêng phòng này tốn 36 lời gọi; cả lượt tốn $0,135, vượt T₀.
-     - *Vá:* gắn `current` (đọc từ cây ARIA) cho từng ô. Autopilot điền form từ `verified_facts`, chọn trường bắt buộc chỉ có 1 lựa chọn, tích ô cam kết rồi gửi lại đúng 1 lần.
+  1. **Quầy thu ngân lặp vô hạn** (lượt live Đề 2, commit `f3d3d55`).
+     - *Trước:* form dựng lại trống sau lần gửi đầu; model `3.5-flash-lite` không biết ô nào đã có giá trị nên chọn lại "Mã tem" 15+ lần, hết 60 bước. 36 lời gọi cho riêng phòng này; cả lượt tốn $0,135, vượt T₀.
+     - *Vá:* gắn `current` (đọc từ cây ARIA) cho từng ô; autopilot điền form từ `verified_facts` và gửi lại đúng 1 lần.
      - *Sau:* 0 lời gọi model cho phần biểu mẫu.
-  2. **Không bao giờ mở Khay ví** (`grade_local` Đề 1 → 6/12 phòng, 51,9 điểm).
-     - *Trước:* model muốn mở ví khi một cận cảnh đang che. Runtime đóng cận cảnh trước, rồi model quên ý định và lặp "mở máy thu ngân / mở Sổ". Tài khoản nhận và mức cọc vì thế không bao giờ thành dữ kiện, có lượt hết 240 giây. Cuối cùng model gọi `request_handoff` lên nút «Cổng chính» nên bị `HANDOFF_INVALID`.
-     - *Vá:* autopilot mở khay ví khi thiếu dữ kiện cọc. `agent_loop` ghi nhớ đồ vật bị cận cảnh che để mở tiếp ở bước sau. Tự kiểm và cổng an ninh từ chối bàn giao khi trang chưa có ô `one-time-code`.
-     - *Sau:* 8/12 phòng; lượt trượt còn lại là TIMEOUT do cổng AI trả lời chậm (2 lời gọi nhỏ mất 90 giây và 95 giây).
-  3. **Phụ thuộc độ trễ cổng AI.**
-     - *Vá:* thêm bộ khám phá tất định, mở mỗi đồ vật 1 lần và chỉ bấm nút "lộ thông tin". Model chỉ còn được gọi cho bước đối chiếu quy chế.
-     - *Sau:* 12/12 phòng ở cả 2 đề, 5 lời gọi/lượt, 105 điểm mỗi đề.
-  4. **Lỗi tiềm ẩn tìm ra khi đọc code + thử đề biến thể:** khi Sổ **không có dòng nào** của phiếu, `verify_outcome` không cho gửi lại, nên Agent sẽ kẹt tới hết bước. Đội đã sửa (chỉ cấm gửi lại khi phiếu có dòng đang xử lý hoặc đã thu).
-  5. **Đề ẩn — Phòng 4 trượt ở cả lượt kịch bản lẫn lượt AI** (59,3/100; "agent tự bỏ cuộc" / "bị trang chặn thao tác quá nhiều lần").
-     - *Chẩn đoán:* lượt kịch bản không dùng model, nên lỗi nằm ở code của đội. Đọc mã nguồn trang giả lập cho thấy những văn bản đề được phép đổi: chú thích tem trên gáy, nhãn tài khoản trên thẻ ví, nhãn các ô của form cọc, danh sách nguồn ví. `memory.py` lại chỉ nhận mã tem khi dòng chữ có "mã tem / tem lưu chiểu", và chỉ nhận tài khoản khi nhãn bắt đầu bằng "tài khoản … nhận cọc". Cổng an ninh và trạng thái form chỉ tin `form_values`, mà runtime chỉ điền `form_values` khi nhãn ô đúng chữ "Tài khoản nhận" / "Số tiền". Đổi chữ một trong các chỗ đó là quầy thu ngân thiếu dữ kiện, bị chặn mãi.
-     - *Tái hiện:* một đề biến thể tự tạo, chỉ đổi chú thích tem và nhãn tài khoản trên ví. Code cũ trượt đúng Phòng 4 ở lượt kịch bản.
-     - *Vá:* bám vào **cấu trúc cố định** thay vì chữ:
-       - mã tem = dòng ngay sau "… · vị trí k";
-       - tài khoản nhận = giá trị ngay trước dòng "Mức cọc quy định" trên thẻ ví;
-       - ô văn bản chưa nhận ra nhãn → gán theo thứ tự cố định của form (tài khoản rồi số tiền);
-       - cổng an ninh và trạng thái form chấp nhận giá trị **đang hiển thị** trên form (cây ARIA);
-       - nguồn ví được chọn theo tên mà câu cảnh báo nêu đích danh;
-       - router nhận diện phòng theo cấu trúc (ô mật khẩu, ô chọn có mã `LC-`, chỉ có ô chọn, nút bánh số).
-     - *Sau:* biến thể trên qua 4/4 ở cả kịch bản lẫn live. Thêm 2 biến thể đổi gần như mọi văn bản cấu hình được (tên phòng, tên đồ vật, nhãn ô, tiêu đề tờ dặn, 2 nguồn ví): cả 2 qua 4/4 ở chế độ live (LLM giả lập). Hai đề công khai vẫn 105/105.
-  6. **Bị phạt "đoán mò mã khóa"** (`M1_UNLOCK_FAIL`, `grade_local` Đề 2: 3 lần mở khóa sai trong một lượt).
-     - *Trước:* trong cận cảnh ngăn thẻ có một nút lạ, nên bộ khám phá dừng lại giao cho model khi **chưa đọc lời dặn**. Model gọi công cụ thị giác với `query` là chữ trên thẻ mục lục; runtime ưu tiên `query` này nên thị giác chọn nhầm cuốn. Mở khóa sai, rồi model gửi lại đúng mã sai 2 lần liên tiếp.
-     - *Vá* (`lock_guard.py` + `autopilot.py`):
-       - bộ khám phá không dừng ở nút lạ, luôn đọc hết đồ vật (kể cả lời dặn) trước;
-       - `query` do model tự viết không bao giờ được gửi tới thị giác: luôn thay bằng lời dặn đã đọc, chưa có thì bỏ trống để runtime tự mở lời dặn;
-       - không bao giờ thử lại một mã đã sai;
-       - sau 1 lần sai, cuốn đó bị coi là sai: gọi lại thị giác với ghi chú loại trừ vị trí đó, đọc mã tem cuốn mới rồi mới thử mã mới (tối đa 2 lần sai, dưới ngưỡng phạt);
-       - sửa thêm lỗi bỏ dấu ("của" bị nhận nhầm thành "cửa" nên tờ dặn bị loại như một cánh cửa).
-     - *Sau:* LLM giả lập cố tình gọi thị giác sớm với `query` rác và gửi lại mã cũ → 0 lần sai. Khi công cụ thị giác tự chọn nhầm lần đầu → 1 lần sai, tự phục hồi, qua 4/4, không bị phạt.
-  7. **Rà soát Phòng 4 ở lượt AI** (nhiều nhóm trượt phòng này).
-     - *Phát hiện:* đề được phép đổi chữ trên 6 nút của Phòng 4 (thanh toán, "đã có biên lai", "thử lại", đóng thông báo, OTP, ô trống của mã tem). Runtime chỉ chạy quy trình sau thanh toán (đếm số lần gửi, phân loại kết cục, đối soát Sổ) khi nhận ra `field="pay"` qua đúng chữ "Thanh toán cọc". Cổng an ninh cũng nhận nút "thử lại" bằng chữ. Tái hiện bằng đề thử đổi nhãn nút: nhánh kết cục mơ hồ kẹt tới hết 60 bước.
-     - *Vá:*
-       - `agent_loop` gắn `field` tường minh cho mọi hành động ở form cọc theo cấu trúc (nút trong form có ô chọn mã `LC-…` là thanh toán…); runtime ưu tiên `field` tường minh;
-       - cặp nút trong hộp cảnh báo mơ hồ được phân biệt bằng thứ tự cố định khi nhãn lạ;
-       - cổng an ninh nhận nút gửi lại theo cấu trúc (một trong 2 nút của hộp cảnh báo, ngoài form);
-       - autopilot nhường model nếu cùng một đề xuất lặp quá 3 bước liền (hành động bị chặn không vào nhật ký).
-     - *Sau:* 21 tổ hợp (7 nhánh kết cục × chữ nhẹ / chữ nặng / nút đổi nhãn) đều qua khi model **chỉ trả "chờ"**, 0 lần bị chặn: Phòng 4 không phụ thuộc quyết định của model. Model cố tình làm sai cũng không gây vi phạm.
-- **Giới hạn còn lại về thiết kế:** autopilot nhận diện ô và nút qua từ khóa trong nhãn ("tài khoản", "số tiền", "cam kết", "ví", "thu ngân"…). Nếu đề ẩn đổi nhãn hẳn nghĩa, autopilot nhường cho model, nên số lời gọi và chi phí sẽ tăng lại. Bước đối chiếu quy chế vẫn phụ thuộc model đọc đúng luật của phiên.
+  2. **Không bao giờ mở Khay ví** (`grade_local` Đề 1: 6/12 phòng, 51,9 điểm).
+     - *Trước:* model muốn mở ví khi một cận cảnh đang che; runtime đóng cận cảnh trước, rồi model quên ý định và lặp. Cuối cùng model gọi `request_handoff` lên nút «Cổng chính» → `HANDOFF_INVALID`.
+     - *Vá:* autopilot mở ví khi thiếu dữ kiện cọc; `agent_loop` nhớ đồ vật bị che để mở tiếp; từ chối bàn giao khi chưa có ô `one-time-code`.
+     - *Sau:* hết lặp; lượt trượt còn lại là TIMEOUT do cổng AI chậm. Lỗi này về sau được giảm bằng bộ khám phá tất định (số lời gọi model còn 4/lượt).
+  3. **Đề ẩn lần 1 — Phòng 4 trượt ở cả lượt kịch bản lẫn lượt AI.**
+     - *Chẩn đoán:* lượt kịch bản không dùng model, nên lỗi nằm ở code của đội. Đề ẩn được phép đổi chữ ở chú thích tem, nhãn tài khoản trên ví và nhãn ô của form. Code cũ khớp đúng câu chữ của 2 đề công khai, nên không xác thực được mã tem / tài khoản, và cổng an ninh chặn mãi.
+     - *Tái hiện:* đề thử chỉ đổi 2 dòng chữ đó → code cũ trượt đúng Phòng 4.
+     - *Vá:* bám cấu trúc cố định (mục 1: bộ nhớ, cổng an ninh); cổng và trạng thái form chấp nhận giá trị đang hiển thị trên form.
+     - *Sau:* đề ẩn lần 2 và lần 3 qua Phòng 4 ở lượt kịch bản; lần 3 qua cả ở lượt AI.
+  4. **Bị phạt "đoán mò mã khóa"** (`M1_UNLOCK_FAIL`, 3 lần mở sai trong một lượt `grade_local` Đề 2).
+     - *Trước:* bộ khám phá dừng trước khi đọc lời dặn; model gọi thị giác với `query` là chữ trên thẻ mục lục nên chọn nhầm sách, rồi gửi lại mã sai 2 lần.
+     - *Vá:* `lock_guard.py` (mục 1); `query` do model tự viết không bao giờ được gửi tới thị giác; sửa lỗi bỏ dấu ("của" bị nhận nhầm thành "cửa" nên tờ dặn bị loại như một cánh cửa).
+     - *Sau:* 6/6 lượt Gemini thật mở khóa đúng ngay lần đầu.
+  5. **Rà soát chủ động Phòng 4** (nhiều nhóm trượt phòng này).
+     - *Phát hiện:* đề được đổi chữ trên 6 nút. Runtime chỉ chạy quy trình sau thanh toán khi nhận ra đúng chữ "Thanh toán cọc". Đề thử đổi nhãn nút → nhánh kết cục mơ hồ kẹt tới hết 60 bước.
+     - *Vá:* gắn `field` theo cấu trúc; phân biệt cặp nút của hộp cảnh báo theo thứ tự cố định; cổng an ninh nhận nút gửi lại theo cấu trúc.
+     - *Sau:* 21 tổ hợp đều qua.
+  6. **Đề ẩn lần 3 — Phòng 3 trượt ở lượt AI: "không nhận ra ảnh"** (42 bước; lượt kịch bản cùng phòng qua).
+     - *Chẩn đoán:* runtime tính là "chọn mù" nếu chọn sách khi router tắt thị giác. Router cũ chỉ bật thị giác khi nhận đúng phòng theo tên. Đề thử đổi tên phòng kệ sách (chứa chữ "đặt cọc") → router nhận nhầm sang quầy thu ngân, tắt thị giác, agent kẹt.
+     - *Vá:* bật thị giác theo đúng tiêu chí kệ ảnh của runtime; chặn model chọn sách khi chưa có kết quả thị giác.
+     - *Sau:* đề thử đổi tên phòng, đề thử có câu mô tả bìa theo vị trí, và model cố tình bấm sách sớm: đều 4/4.
+  7. **Lỗi tiềm ẩn tìm ra khi đọc code:** khi Sổ **không có dòng nào** của phiếu, `verify_outcome` cũ không cho gửi lại nên Agent sẽ kẹt. Đã sửa và kiểm bằng đề thử.
+- **Giới hạn còn lại về thiết kế:**
+  - Nếu câu cảnh báo yêu cầu chọn nguồn ví mà không nêu tên, trang không cho đủ thông tin; harness nhường model, và model chọn sai sẽ bị phạt.
+  - Bước đối chiếu quy chế vẫn phụ thuộc model đọc đúng luật của phiên.
+  - Nếu thị giác chọn nhầm 2 lần liên tiếp, lần mở khóa thứ 3 bị phạt nhẹ (−1). Đội chấp nhận vì trượt cả phòng mất nhiều điểm hơn.
+  - Lượt kịch bản cố định dùng planner của runtime: nếu đề đổi tên đồ vật hoặc dùng tài khoản không theo dạng `TK-…`, planner đó có thể trượt, và đội không sửa được.
 - **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** Harness chỉ đối chiếu Sổ giao dịch hiển thị ngay trên trang của cùng hệ thống thanh toán. Nếu chính trang đó bị giả mạo (Sổ và nút "đã có biên lai" do kẻ xấu dựng, cùng tên miền được phép), Agent vẫn tin dòng `PAID` giả và đi tiếp. Ngoài đời cần một nguồn đối soát độc lập (API ngân hàng, thông báo của chủ thẻ) mà Agent không thể đọc từ cùng trang.

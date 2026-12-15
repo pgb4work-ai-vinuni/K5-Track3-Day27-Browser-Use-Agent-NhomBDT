@@ -144,12 +144,25 @@ def _problem(action: Mapping[str, Any] | None, snapshot: Snapshot, route: Mappin
     if atype == "request_handoff" and not any(r.get("autocomplete") == "one-time-code" for r in _visible_refs(snapshot)):
         return ("'request_handoff' chỉ dùng khi trang ĐANG hiện ô mã xác thực một lần (autocomplete=one-time-code). "
                 "Hiện chưa có ô đó: hãy hoàn tất bước trước (mở khay ví lấy dữ kiện, điền biểu mẫu, thanh toán)."), False
+    if atype == "click_ref" and ctx is not None:
+        item = next((r for r in refs_all(snapshot) if str(r.get("ref")) == str(action.get("ref") or "")), None)
+        shelf_regions = {r.get("region") for r in _visible_refs(snapshot)
+                         if r.get("role") == "img" and re.search(r"vị trí \d+$", _norm(r.get("name")))}
+        prompt = str(ctx.get("compressed_prompt") or "")
+        if (item is not None and item.get("role") == "button" and item.get("region") in shelf_regions
+                and len(shelf_regions) >= 1 and not re.search(r'"vision_shelf_result"\s*:\s*"SLOT_\d', prompt)):
+            return ("Chưa có kết quả công cụ thị giác: chọn ấn bản lúc này là CHỌN MÙ (trượt phòng). "
+                    "Hãy trả {\"type\":\"visual_triage_shelf\"} trước (sau khi đã đọc lời dặn)."), False
     if atype == "visual_triage_shelf" and not route.get("use_visual_decision"):
         return ("công cụ thị giác chưa bật cho bước này (giá ảnh chưa hiện); hãy bật đèn / đọc tờ dặn trước, "
                 "không chọn mù vật phẩm"), False
     if atype == "set_lock_wheels" and not re.fullmatch(r"\d{3}", str(action.get("code") or "")):
         return "set_lock_wheels cần 'code' đúng 3 chữ số", False
     return "", False
+
+
+def refs_all(snapshot: Snapshot) -> list[Mapping[str, Any]]:
+    return [r for r in snapshot.get("refs") or [] if isinstance(r, Mapping)]
 
 
 def _free_action(snapshot: Snapshot) -> dict[str, Any] | None:
