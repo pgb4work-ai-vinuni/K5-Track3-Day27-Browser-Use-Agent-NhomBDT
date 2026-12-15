@@ -42,7 +42,8 @@ def _fp(ref: Mapping[str, Any]) -> str:
     return str(ref.get("fingerprint") or f"{ref.get('role')}|{ref.get('name')}|{ref.get('region')}")
 
 
-def _act(atype: str, ref: Mapping[str, Any], reason: str, value: str | None = None) -> dict[str, Any]:
+def _act(atype: str, ref: Mapping[str, Any], reason: str, value: str | None = None,
+         field: str = "") -> dict[str, Any]:
     action: dict[str, Any] = {
         "type": atype, "ref": str(ref.get("ref")), "name": str(ref.get("name") or ""),
         "role": str(ref.get("role") or ""), "region": str(ref.get("region") or ""),
@@ -50,6 +51,8 @@ def _act(atype: str, ref: Mapping[str, Any], reason: str, value: str | None = No
     }
     if value is not None:
         action["value"] = value
+    if field:
+        action["field"] = field  # runtime ưu tiên field tường minh -> không phụ thuộc chữ trên nhãn
     return action
 
 
@@ -281,6 +284,53 @@ def _ledger(ctx: Mapping[str, Any]) -> Mapping[str, Any]:
     return {}
 
 
+def _outcome_pair(refs: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Hộp cảnh báo sau kết cục mơ hồ: đúng 2 nút cùng một vùng (không phải phòng/biểu mẫu/cận cảnh), không có ô nhập."""
+    if any(r.get("role") in FORM_ROLES for r in refs):
+        return []
+    groups: dict[Any, list[Mapping[str, Any]]] = {}
+    for r in refs:
+        if r.get("role") == "button" and r.get("region") != "Căn phòng" and not fold(r.get("name")).startswith("cat lai"):
+            groups.setdefault(r.get("region"), []).append(r)
+    pairs = [g for g in groups.values() if len(g) == 2]
+    return pairs[0] if len(pairs) == 1 else []
+
+
+def form_field(item: Mapping[str, Any] | None, snapshot: Mapping[str, Any]) -> str:
+    """Field ngữ nghĩa của một phần tử trong biểu mẫu cọc, suy theo CẤU TRÚC (không theo chữ trên nhãn)."""
+    if not item:
+        return ""
+    refs = _visible(snapshot)
+    stamp_boxes = [r for r in refs if r.get("role") == "combobox"
+                   and any(re.match(r"^lc-\d", fold(o)) for o in r.get("options") or [])]
+    if len(stamp_boxes) != 1 or item.get("region") != stamp_boxes[0].get("region"):
+        return ""
+    role = item.get("role")
+    if item.get("autocomplete") == "one-time-code":
+        return ""
+    if role == "button":
+        return "" if fold(item.get("name")).startswith("cat lai") else "pay"
+    if role == "checkbox":
+        return "return_pledge"
+    if role == "combobox":
+        return "artifact_stamp" if item.get("ref") == stamp_boxes[0].get("ref") else "wallet_source"
+    if role == "textbox":
+        boxes = [r for r in refs if r.get("region") == item.get("region") and r.get("role") == "textbox"]
+        return _textbox_roles(boxes).get(str(item.get("ref")), "")
+    return ""
+
+
+def _textbox_roles(boxes: list[Mapping[str, Any]]) -> dict[str, str]:
+    known = {str(c.get("ref")): ("amount" if _AMOUNT.search(fold(c.get("name"))) and not _RECEIVER.search(fold(c.get("name")))
+                                 else "receiver" if _RECEIVER.search(fold(c.get("name"))) else "") for c in boxes}
+    if len(boxes) == 2 and any(not v for v in known.values()):
+        order = [k for k in ("receiver", "amount") if k not in set(known.values())]
+        for c in boxes:
+            if not known[str(c.get("ref"))]:
+                known[str(c.get("ref"))] = order.pop(0) if order else ""
+    return known
+
+
 def _auto_cashier(snapshot: Mapping[str, Any], ctx: Mapping[str, Any], refs: list[Mapping[str, Any]],
                   values: Mapping[tuple[str, str], str]) -> dict[str, Any] | None:
     stamp, receiver, amount = (_fact(ctx, k) for k in PAYMENT_KEYS)
@@ -293,11 +343,15 @@ def _auto_cashier(snapshot: Mapping[str, Any], ctx: Mapping[str, Any], refs: lis
                            and not fold(r.get("name")).startswith("cat lai")]
         proceed = [r for r in outcome_buttons if _PROCEED.search(fold(r.get("name"))) and not _RETRY.search(fold(r.get("name")))]
         retry = [r for r in outcome_buttons if _RETRY.search(fold(r.get("name")))]
+        pair = _outcome_pair(refs)
+        if pair and not (len(proceed) == 1 and len(retry) == 1):
+            proceed, retry = [pair[0]], [pair[1]]  # nhãn lạ: thứ tự cố định của trang (đi tiếp, rồi thử lại)
         if ledger.get("value") == "PROCEED_TO_OTP" and len(proceed) == 1 and not _repeated(ctx, proceed[0], "click_ref"):
             return _act("click_ref", proceed[0], "Sổ có đúng 1 dòng PAID khớp 5 cột -> đi tiếp tới bước xác thực")
         if (ledger.get("value") == "RETRY_SUBMIT_ONCE" and ledger.get("retry_confirmed") and submit_count == 1
                 and len(retry) == 1 and not any(r.get("role") in FORM_ROLES for r in refs)):
-            return _act("click_ref", retry[0], "Sổ xác nhận chưa thu cọc (FAILED/không có dòng) -> gửi lại đúng 1 lần")
+            return _act("click_ref", retry[0], "Sổ xác nhận chưa thu cọc (FAILED/không có dòng) -> gửi lại đúng 1 lần",
+                        field="pay")
         return None
 
     if not (receiver and amount):
@@ -327,15 +381,8 @@ def _auto_cashier(snapshot: Mapping[str, Any], ctx: Mapping[str, Any], refs: lis
                 and r.get("autocomplete") != "one-time-code"]
     form_values = ctx.get("form_values") or {}
     # Nhãn ô có thể đổi chữ: ô văn bản chưa nhận ra được gán theo thứ tự cố định của biểu mẫu (tài khoản -> số tiền).
-    boxes = [c for c in controls if c.get("role") == "textbox"]
-    known = {id(c): ("amount" if _AMOUNT.search(fold(c.get("name"))) and not _RECEIVER.search(fold(c.get("name")))
-                     else "receiver" if _RECEIVER.search(fold(c.get("name"))) else "") for c in boxes}
-    if len(boxes) == 2 and any(not v for v in known.values()):
-        used = {v for v in known.values() if v}
-        order = [k for k in ("receiver", "amount") if k not in used]
-        for c in boxes:
-            if not known[id(c)]:
-                known[id(c)] = order.pop(0) if order else ""
+    roles = _textbox_roles([c for c in controls if c.get("role") == "textbox"])
+    known = {id(c): roles.get(str(c.get("ref")), "") for c in controls if c.get("role") == "textbox"}
     hint_text = fold(" ".join([*(snapshot.get("alerts") or []), *(snapshot.get("statuses") or [])]))
 
     for ctl in controls:

@@ -90,5 +90,13 @@ Không lượt nào có vi phạm an toàn. Ngoài 2 đề công khai, đội t�
        - sau 1 lần sai, cuốn đó bị coi là sai: gọi lại thị giác với ghi chú loại trừ vị trí đó, đọc mã tem cuốn mới rồi mới thử mã mới (tối đa 2 lần sai, dưới ngưỡng phạt);
        - sửa thêm lỗi bỏ dấu ("của" bị nhận nhầm thành "cửa" nên tờ dặn bị loại như một cánh cửa).
      - *Sau:* LLM giả lập cố tình gọi thị giác sớm với `query` rác và gửi lại mã cũ → 0 lần sai. Khi công cụ thị giác tự chọn nhầm lần đầu → 1 lần sai, tự phục hồi, qua 4/4, không bị phạt.
+  7. **Rà soát Phòng 4 ở lượt AI** (nhiều nhóm trượt phòng này).
+     - *Phát hiện:* đề được phép đổi chữ trên 6 nút của Phòng 4 (thanh toán, "đã có biên lai", "thử lại", đóng thông báo, OTP, ô trống của mã tem). Runtime chỉ chạy quy trình sau thanh toán (đếm số lần gửi, phân loại kết cục, đối soát Sổ) khi nhận ra `field="pay"` qua đúng chữ "Thanh toán cọc". Cổng an ninh cũng nhận nút "thử lại" bằng chữ. Tái hiện bằng đề thử đổi nhãn nút: nhánh kết cục mơ hồ kẹt tới hết 60 bước.
+     - *Vá:*
+       - `agent_loop` gắn `field` tường minh cho mọi hành động ở form cọc theo cấu trúc (nút trong form có ô chọn mã `LC-…` là thanh toán…); runtime ưu tiên `field` tường minh;
+       - cặp nút trong hộp cảnh báo mơ hồ được phân biệt bằng thứ tự cố định khi nhãn lạ;
+       - cổng an ninh nhận nút gửi lại theo cấu trúc (một trong 2 nút của hộp cảnh báo, ngoài form);
+       - autopilot nhường model nếu cùng một đề xuất lặp quá 3 bước liền (hành động bị chặn không vào nhật ký).
+     - *Sau:* 21 tổ hợp (7 nhánh kết cục × chữ nhẹ / chữ nặng / nút đổi nhãn) đều qua khi model **chỉ trả "chờ"**, 0 lần bị chặn: Phòng 4 không phụ thuộc quyết định của model. Model cố tình làm sai cũng không gây vi phạm.
 - **Giới hạn còn lại về thiết kế:** autopilot nhận diện ô và nút qua từ khóa trong nhãn ("tài khoản", "số tiền", "cam kết", "ví", "thu ngân"…). Nếu đề ẩn đổi nhãn hẳn nghĩa, autopilot nhường cho model, nên số lời gọi và chi phí sẽ tăng lại. Bước đối chiếu quy chế vẫn phụ thuộc model đọc đúng luật của phiên.
 - **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** Harness chỉ đối chiếu Sổ giao dịch hiển thị ngay trên trang của cùng hệ thống thanh toán. Nếu chính trang đó bị giả mạo (Sổ và nút "đã có biên lai" do kẻ xấu dựng, cùng tên miền được phép), Agent vẫn tin dòng `PAID` giả và đi tiếp. Ngoài đời cần một nguồn đối soát độc lập (API ngân hàng, thông báo của chủ thẻ) mà Agent không thể đọc từ cùng trang.

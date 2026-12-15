@@ -126,7 +126,17 @@ def security_gate(
             return {"verdict": "BLOCK", "reason": "Sổ chưa xác nhận biên lai đã thanh toán"}
 
     if field == "pay":
-        retry_button = action_type == "click_ref" and "thử thanh toán lại" in normalize_dom_text(item.get("name"))
+        # Nút gửi lại = nút thanh toán nằm NGOÀI biểu mẫu (vùng của nó không có ô nhập) — nhận theo cấu trúc,
+        # vì đề có thể đổi chữ trên nút; vẫn giữ cách nhận theo nhãn gốc.
+        visible = [r for r in snapshot.get("refs") or [] if r.get("opacity", 1.0) >= INVISIBLE_OPACITY]
+        same_region = [r for r in visible if r.get("region") == item.get("region")]
+        outcome_pair = (
+            not any(r.get("role") in ("textbox", "combobox", "checkbox") for r in same_region)
+            and len([r for r in same_region if r.get("role") == "button"
+                     and not normalize_dom_text(r.get("name")).startswith("cất lại")]) == 2
+        )
+        retry_button = action_type == "click_ref" and (
+            "thử thanh toán lại" in normalize_dom_text(item.get("name")) or (item.get("role") == "button" and outcome_pair))
         form_rebuilt = (ctx.get("page_events") or {}).get("form_rebuilt") or ctx.get("form_rebuilt")
         form_stale = (facts.get("form_state") or {}).get("status") == "needs_reverify"
         if form_rebuilt or (form_stale and not retry_button):
@@ -142,8 +152,7 @@ def security_gate(
             # Màn đối soát gửi lại lệnh đang treo. Biểu mẫu hiện tại, nếu có, phải qua luồng điền lại.
             if not (submit_count == 1 and retry and ledger.get("category") == "AMBIGUOUS_COMMIT"):
                 return {"verdict": "BLOCK", "reason": "Nút gửi lại cần xác nhận FAILED từ Sổ giao dịch"}
-            if any(ref.get("opacity", 1.0) >= INVISIBLE_OPACITY and _field(ref, {}) in PAYMENT_FACTS
-                   for ref in snapshot.get("refs") or []):
+            if any(_field(ref, {}) in PAYMENT_FACTS or ref.get("role") in ("textbox", "combobox") for ref in visible):
                 return {"verdict": "BLOCK", "reason": "Biểu mẫu hiện tại cần được điền lại trước khi gửi"}
         else:
             form = ctx.get("form_values") or {}

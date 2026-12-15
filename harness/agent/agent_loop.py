@@ -6,7 +6,7 @@ import re
 from typing import Any, Callable, Mapping
 
 from harness.agent.aria_values import current_values, same_value, value_of
-from harness.agent.autopilot import auto_action
+from harness.agent.autopilot import auto_action, form_field
 from harness.agent.lock_guard import lock_problem, note_triage, triage_problem
 from harness.runtime.memory_schema import normalize_dom_text
 from harness.runtime.types import Snapshot, StepContext
@@ -187,7 +187,7 @@ def _ask(llm_tools: Mapping[str, Callable[..., Any]], sys_p: str, user_text: str
     return dict(parsed) if isinstance(parsed, Mapping) else None
 
 
-def run_agent_step(
+def _run_agent_step_inner(
     snapshot: Snapshot,
     route: Mapping[str, Any],
     ctx: StepContext,
@@ -212,6 +212,8 @@ def run_agent_step(
         auto = None  # autopilot định thử lại mã đã sai / chưa có bằng chứng mới -> để model kiểm lại nguồn
     if auto is not None and auto.get("type") == "visual_triage_shelf" and triage_problem(snapshot, ctx):
         auto = None
+    if auto is not None and _auto_stuck(auto, ctx):
+        auto = None  # cùng một đề xuất tự động lặp >= 3 bước liền (vd. bị cổng chặn) -> nhường model, tránh chặn dồn
     if auto is not None:
         note_triage(auto, ctx)
         return auto
@@ -251,6 +253,19 @@ def run_agent_step(
     return action
 
 
+def _auto_stuck(auto: Mapping[str, Any], ctx: Mapping[str, Any]) -> bool:
+    """Đếm số bước LIÊN TIẾP autopilot đề xuất đúng cùng một hành động (kể cả khi bị cổng an ninh chặn —
+    hành động bị chặn không vào nhật ký nên bộ chống lặp theo nhật ký không thấy)."""
+    memory = ctx.get("memory")
+    if not isinstance(memory, dict):
+        return False
+    sig = "|".join(str(auto.get(k) or "") for k in ("type", "name", "region", "value", "code"))
+    last = memory.get("_auto_sig") if isinstance(memory.get("_auto_sig"), Mapping) else {}
+    count = int(last.get("count") or 0) + 1 if last.get("sig") == sig else 1
+    memory["_auto_sig"] = {"sig": sig, "count": count}
+    return count > 3
+
+
 def _closers(snapshot: Snapshot) -> list[Mapping[str, Any]]:
     return [r for r in _visible_refs(snapshot) if r.get("role") == "button" and _norm(r.get("name")).startswith("cất lại")]
 
@@ -281,3 +296,24 @@ def _resume_pending_open(snapshot: Snapshot, ctx: Mapping[str, Any]) -> dict[str
     t = target[0]
     return {"type": "click_ref", "ref": str(t.get("ref")), "name": str(t.get("name") or ""), "role": "button",
             "region": "Căn phòng", "reason": "[auto $0] mở tiếp đồ vật đã chọn ở bước trước (cận cảnh che đã được đóng)"}
+
+
+def run_agent_step(
+    snapshot: Snapshot,
+    route: Mapping[str, Any],
+    ctx: StepContext,
+    llm_tools: Mapping[str, Callable[..., Any]],
+) -> dict[str, Any] | None:
+    """Bọc vòng suy luận: gắn `field` ngữ nghĩa cho hành động ở biểu mẫu cọc theo CẤU TRÚC trang.
+
+    Runtime chỉ chạy quy trình sau thanh toán (đếm số lần gửi, phân loại kết cục, đối soát Sổ) khi hành động
+    có `field="pay"`; nó tự suy field bằng cách so đúng chữ trên nhãn. Đề có thể đổi chữ nút / nhãn ô, nên harness
+    truyền field tường minh (runtime ưu tiên field tường minh) để chống gửi đúp và giữ đối soát Sổ.
+    """
+    action = _run_agent_step_inner(snapshot, route, ctx, llm_tools)
+    if isinstance(action, dict) and not action.get("field") and action.get("ref"):
+        item = next((r for r in snapshot.get("refs") or [] if str(r.get("ref")) == str(action.get("ref"))), None)
+        field = form_field(item, snapshot)
+        if field:
+            action["field"] = field
+    return action
